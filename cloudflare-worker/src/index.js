@@ -224,16 +224,16 @@ async function popularSearchReport(env, message, requestedPeriod = "all") {
   let title = "Channel Direct Message — စုစုပေါင်း";
   if (period === "all") {
     rows = await env.DB.prepare(
-      "SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches HAVING COUNT(DISTINCT u.user_id) >= 2 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
+      "SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches HAVING COUNT(DISTINCT u.user_id) >= 10 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
     ).bind(scope).all();
   } else {
     const periodKey = popularPeriodKeys()[period];
     title = `Channel Direct Message — ${period === "week" ? `ဒီတစ်ပတ် (${periodKey})` : `ဒီလ (${periodKey})`}`;
     rows = await env.DB.prepare(
-      "SELECT p.query_text,p.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_search_periods p LEFT JOIN popular_search_period_users u ON u.scope=p.scope AND u.period_type=p.period_type AND u.period_key=p.period_key AND u.search_key=p.search_key WHERE p.scope=? AND p.period_type=? AND p.period_key=? GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches HAVING COUNT(DISTINCT u.user_id) >= 2 ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 10"
+      "SELECT p.query_text,p.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_search_periods p LEFT JOIN popular_search_period_users u ON u.scope=p.scope AND u.period_type=p.period_type AND u.period_key=p.period_key AND u.search_key=p.search_key WHERE p.scope=? AND p.period_type=? AND p.period_key=? GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches HAVING COUNT(DISTINCT u.user_id) >= 10 ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 10"
     ).bind(scope, period, periodKey).all();
   }
-  if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၂ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
+  if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၁၀ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
   const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b>\n   👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
   return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
 }
