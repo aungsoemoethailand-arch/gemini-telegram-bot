@@ -3166,7 +3166,23 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     if (command === "/faqlist") {
       const rows = await env.DB.prepare("SELECT id,trigger,answer FROM secretary_faq ORDER BY id DESC LIMIT 50").all();
       if (!(rows.results || []).length) return reply("FAQ မထည့်ရသေးပါ။");
-      return reply(`<b>Secretary FAQ (${rows.results.length})</b>\n\n${rows.results.map((row) => `<code>${row.id}</code>. <b>${escapeHtml(row.trigger)}</b>\n${escapeHtml(row.answer)}`).join("\n\n")}`);
+      const entries = rows.results.map((row) => `<code>${row.id}</code>. <b>${escapeHtml(row.trigger)}</b>\n${escapeHtml(row.answer)}`);
+      const chunks = [];
+      let current = "";
+      for (const entry of entries) {
+        const candidate = current ? `${current}\n\n${entry}` : entry;
+        if (candidate.length > 3200 && current) {
+          chunks.push(current);
+          current = entry;
+        } else {
+          current = candidate;
+        }
+      }
+      if (current) chunks.push(current);
+      for (let index = 0; index < chunks.length; index += 1) {
+        await sendMessage(env, chatId, `<b>Secretary FAQ (${rows.results.length}) — ${index + 1}/${chunks.length}</b>\n\n${chunks[index]}`, cleanup);
+      }
+      return null;
     }
     if (command === "/faqdel") {
       const id = Number(args[0]);
