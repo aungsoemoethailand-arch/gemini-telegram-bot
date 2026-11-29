@@ -1,6 +1,8 @@
 import Rabbit from "rabbit-node";
 
 const MAX_BOOK_RESULTS = 40;
+const BOOK_RESULTS_PER_PAGE = 5;
+const BOOK_RESULTS_INLINE_LIMIT = 5;
 
 const SEARCH_INTROS = [
   "စာအုပ်စာရင်းကို ရှာပေးထားပါတယ်ရှင်။",
@@ -23,10 +25,13 @@ const chatWriteCache = new Map();
 const userWriteCache = new Map();
 const searchThrottle = new Map();
 const searchSessionCache = new Map();
+const runtimeSettingsCache = new Map();
+let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
 let bookRowsCache = null;
 let bookSearchEntriesCache = null;
 let bookRowsCacheAt = 0;
+let aiReplyQueue = Promise.resolve();
 
 function nextSearchIntro(chatId) {
   const previous = lastSearchIntro.get(String(chatId));
@@ -95,6 +100,40 @@ function userMention(user) {
   return `<a href="tg://user?id=${user.id}">${escapeHtml(name)}</a>`;
 }
 
+function sleep(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function reserveAiDailyQuota(env, userId) {
+  const id = String(userId || "");
+  if (!id) return true;
+  if (adminId(env) && id === adminId(env)) return true;
+  const unlimited = await env.DB.prepare("SELECT user_id FROM ai_unlimited_users WHERE user_id=?").bind(id).first();
+  if (unlimited?.user_id) return true;
+  // Daily AI quota resets at Myanmar Standard Time midnight (UTC+06:30).
+  const day = new Date(Date.now() + (6.5 * 60 * 60 * 1000)).toISOString().slice(0, 10);
+  const now = Math.floor(Date.now() / 1000);
+  const result = await env.DB.prepare(`
+    INSERT INTO ai_daily_usage(user_id,usage_day,request_count,updated_at)
+    VALUES(?,?,1,?)
+    ON CONFLICT(user_id,usage_day) DO UPDATE SET
+      request_count=request_count+1,
+      updated_at=excluded.updated_at
+      WHERE request_count < 15
+  `).bind(id, day, now).run();
+  return Number(result?.meta?.changes || 0) > 0;
+}
+
+function queueAiReply(task) {
+  const run = aiReplyQueue.then(async () => {
+    const result = await task();
+    await sleep(5000);
+    return result;
+  });
+  aiReplyQueue = run.catch(() => null);
+  return run;
+}
+
 function normalizeMyanmarInput(value) {
   let text = String(value ?? "");
 
@@ -125,6 +164,42 @@ function normalize(value) {
     .replace(/[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu, "")
     .toLowerCase()
     .replace(/[\s\-–—_.,၊။:;!?()[\]{}"'`/\\|+*=<>၊။၊]+/gu, "");
+}
+
+function popularSearchScope(message) {
+  return message?.chat?.is_direct_messages ? "channel_dm" : null;
+}
+
+function searchChatType(message) {
+  return message?.chat?.is_direct_messages ? "channel_dm" : (message?.chat?.type || "private");
+}
+
+async function recordPopularSearch(env, message, query) {
+  const scope = popularSearchScope(message);
+  const queryText = String(query || "").trim().replace(/\s+/gu, " ");
+  const searchKey = normalize(queryText);
+  const userId = String(message?.from?.id || "");
+  if (!scope || !searchKey || !userId || queryText.length > 200) return;
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO popular_searches(scope,search_key,query_text,total_searches,last_searched_at) VALUES(?,?,?,1,?) ON CONFLICT(scope,search_key) DO UPDATE SET total_searches=total_searches+1,query_text=excluded.query_text,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, searchKey, queryText, now),
+    env.DB.prepare(
+      "INSERT INTO popular_search_users(scope,search_key,user_id,search_count,last_searched_at) VALUES(?,?,?,1,?) ON CONFLICT(scope,search_key,user_id) DO UPDATE SET search_count=search_count+1,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, searchKey, userId, now),
+  ]);
+}
+
+async function popularSearchReport(env, message) {
+  const scope = "channel_dm";
+  const rows = await env.DB.prepare(
+    "SELECT s.query_text,s.total_searches,COUNT(u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
+  ).bind(scope).all();
+  const title = "Channel Direct Message";
+  if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nရှာဖွေမှုမှတ်တမ်း မရှိသေးပါ။`;
+  const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b>\n   👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+  return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
 }
 
 const CATEGORY_SEARCH_ALIASES = [
@@ -271,7 +346,7 @@ function directMessageExtra(message) {
   return message?.chat?.is_direct_messages && topicId != null ? { direct_messages_topic_id: topicId } : {};
 }
 function autoDeleteEnabled(env) {
-  return env.AUTO_DELETE_ENABLED !== "false" && env.AUTO_DELETE_ENABLED !== "0";
+  return runtimeSetting(env, "autodelete", env.AUTO_DELETE_ENABLED !== "false" && env.AUTO_DELETE_ENABLED !== "0");
 }
 
 function allowCatalogSearch(message) {
@@ -289,7 +364,7 @@ function allowCatalogSearch(message) {
 }
 
 function morningGreetingEnabled(env) {
-  return env.ENABLE_MORNING_GREETING !== "false" && env.ENABLE_MORNING_GREETING !== "0";
+  return runtimeSetting(env, "morning", env.ENABLE_MORNING_GREETING !== "false" && env.ENABLE_MORNING_GREETING !== "0");
 }
 
 function memberGreetingEnabled(env) {
@@ -308,6 +383,51 @@ function adminId(env) {
   return String(env.ADMIN_TELEGRAM_ID || env.ADMIN_TELEGRAM_ID2 || "").trim();
 }
 
+const BOT_SETTING_DEFS = [
+  ["morning", "🌅 Morning Greeting", "ENABLE_MORNING_GREETING"],
+  ["group_ai", "🤖 Group AI", "GROUP_AI_ENABLED"],
+  ["dm_ai", "💬 Bot DM AI", "DM_AI_ENABLED"],
+  ["channel_ai", "📣 Channel DM AI", "CHANNEL_DM_AI_ENABLED"],
+  ["rich", "✨ Rich Messages", "ENABLE_RICH_MESSAGES"],
+  ["secretary", "🧑‍💼 Secretary Mode", "SECRETARY_MODE_ENABLED"],
+  ["autodelete", "🧹 Auto Delete", "AUTO_DELETE_ENABLED"],
+];
+
+async function refreshRuntimeSettings(env, force = false) {
+  if (!force && Date.now() - runtimeSettingsLoadedAt < 30000) return;
+  const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM bot_settings").all();
+  for (const row of rows.results || []) runtimeSettingsCache.set(String(row.setting_key), String(row.setting_value) === "1");
+  runtimeSettingsLoadedAt = Date.now();
+}
+
+function runtimeSetting(env, key, fallback) {
+  return runtimeSettingsCache.has(key) ? runtimeSettingsCache.get(key) : fallback;
+}
+
+async function setRuntimeSetting(env, key, enabled, userId) {
+  await env.DB.prepare(
+    "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
+  ).bind(key, enabled ? "1" : "0", String(userId || ""), Math.floor(Date.now() / 1000)).run();
+  runtimeSettingsCache.set(key, Boolean(enabled));
+  runtimeSettingsLoadedAt = Date.now();
+}
+
+function settingDefault(env, envKey) {
+  return env[envKey] !== "false" && env[envKey] !== "0";
+}
+
+async function settingsMenu(env, message, edit = false) {
+  await refreshRuntimeSettings(env);
+  const rows = BOT_SETTING_DEFS.map(([key, label, envKey]) => {
+    const enabled = runtimeSetting(env, key, settingDefault(env, envKey));
+    return [{ text: `${enabled ? "✅" : "❌"} ${label}`, callback_data: `setting:toggle:${key}` }];
+  });
+  const text = "<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်";
+  const extra = { reply_markup: { inline_keyboard: rows } };
+  if (edit) return editMessage(env, message.chat.id, message.message_id, text, extra);
+  return sendMessage(env, message.chat.id, text, extra);
+}
+
 async function rememberUser(env, user) {
   if (!user?.id) return;
   const cacheKey = String(user.id);
@@ -323,6 +443,12 @@ async function rememberUser(env, user) {
 
 async function isAdmin(env, user) {
   return Boolean(user?.id && adminId(env) && String(user.id) === adminId(env));
+}
+
+async function isBotUserBlocked(env, user) {
+  if (!user?.id) return false;
+  const row = await env.DB.prepare("SELECT user_id FROM blocked_bot_users WHERE user_id=?").bind(String(user.id)).first();
+  return Boolean(row);
 }
 
 async function rememberChat(env, chat) {
@@ -411,9 +537,9 @@ const MORNING_GREETING_TEXTS = [
   "📖 <b>စာအုပ်ကောင်းနဲ့ နေ့သစ်စကြရအောင်</b>\nအားလုံးအတွက် အောင်မြင်ခြင်းနဲ့ ပျော်ရွှင်ခြင်းများ ရရှိပါစေ ✨",
 ];
 
-function bangkokClock() {
+function myanmarClock() {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Bangkok", year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: "Asia/Yangon", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", hour12: false,
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
@@ -422,7 +548,7 @@ function bangkokClock() {
 
 async function sendMorningGreetings(env) {
   if (!morningGreetingEnabled(env)) return;
-  const clock = bangkokClock();
+  const clock = myanmarClock();
   if (clock.hour !== 7 || clock.minute > 4) return;
   const groups = await connectedGroups(env);
   const dayNumber = Math.floor(Date.parse(`${clock.date}T00:00:00Z`) / 86400000);
@@ -588,14 +714,21 @@ function isReviewRecord(row) {
 }
 
 async function telegram(env, method, body) {
-  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.ok === false) throw new Error(`Telegram ${method} HTTP ${response.status}: ${payload.description || "unknown error"}`);
-  return payload;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) throw new Error(`Telegram ${method} HTTP ${response.status}: ${payload.description || "unknown error"}`);
+    return payload;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function ensureWebhook(env) {
@@ -607,8 +740,63 @@ async function ensureWebhook(env) {
   });
 }
 
+function draftTextFromRichMessage(richMessage) {
+  const texts = [];
+  const walk = (value) => {
+    if (!value) return;
+    if (typeof value === "string") { texts.push(value); return; }
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    if (typeof value === "object") {
+      if (typeof value.text === "string") texts.push(value.text);
+      if (value.blocks) walk(value.blocks);
+      if (value.items) walk(value.items);
+    }
+  };
+  walk(richMessage?.blocks || richMessage);
+  return texts.join("\n").replace(/\n{3,}/gu, "\n\n").trim().slice(0, 4096);
+}
+
+async function sendPrivateDraftPreview(env, chatId, text, draftId = Math.max(1, Math.floor(Date.now() % 2000000000))) {
+  const source = String(text || "").slice(0, 4096);
+  if (!source) return;
+  const steps = Math.min(6, Math.max(2, Math.ceil(source.length / 70)));
+  for (let index = 1; index <= steps; index += 1) {
+    const end = Math.max(1, Math.ceil(source.length * index / steps));
+    await telegram(env, "sendMessageDraft", { chat_id: chatId, draft_id: draftId, text: source.slice(0, end), parse_mode: "HTML" });
+    if (index < steps) await new Promise((resolve) => setTimeout(resolve, 90));
+  }
+}
+
+function progressivePlainText(text) {
+  return escapeHtml(String(text || "").replace(/<[^>]*>/gu, "").replace(/\n{3,}/gu, "\n\n").trim()).slice(0, 4096);
+}
+
+async function sendProgressivePreview(env, chatId, text, telegramExtra = {}) {
+  const source = progressivePlainText(text);
+  if (!source) return null;
+  const first = await telegram(env, "sendMessage", { chat_id: chatId, text: source.slice(0, Math.min(70, source.length)), parse_mode: "HTML", disable_web_page_preview: true, ...telegramExtra });
+  const messageId = first.result?.message_id;
+  if (!messageId) return first;
+  const steps = Math.min(6, Math.max(2, Math.ceil(source.length / 70)));
+  for (let index = 2; index <= steps; index += 1) {
+    const end = Math.max(1, Math.ceil(source.length * index / steps));
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await telegram(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: source.slice(0, end), parse_mode: "HTML", disable_web_page_preview: true, ...telegramExtra });
+  }
+  return first;
+}
+
 async function sendMessage(env, chatId, text, extra = {}) {
-  const { __deleteAfterSeconds, ...telegramExtra } = extra;
+  const { __deleteAfterSeconds, __streamDraft, __progressiveReply, ...telegramExtra } = extra;
+  if (__streamDraft) {
+    try { await sendPrivateDraftPreview(env, chatId, text); } catch (error) { console.log("Private draft preview skipped", error?.message || "unknown error"); }
+  }
+  if (__progressiveReply) {
+    try {
+      const preview = await sendProgressivePreview(env, chatId, text, telegramExtra);
+      if (preview?.result?.message_id) await telegram(env, "deleteMessage", { chat_id: chatId, message_id: preview.result.message_id });
+    } catch (error) { console.log("Progressive preview skipped", error?.message || "unknown error"); }
+  }
   const result = await telegram(env, "sendMessage", {
     chat_id: chatId,
     text,
@@ -622,8 +810,43 @@ async function sendMessage(env, chatId, text, extra = {}) {
   return result;
 }
 
+function richSearchEnabled(env, chatType) {
+  if (!runtimeSetting(env, "rich", env.ENABLE_RICH_MESSAGES === "true")) return false;
+  if (chatType === "private") return env.RICH_MESSAGES_PRIVATE === "true";
+  if (["group", "supergroup"].includes(chatType)) return env.RICH_MESSAGES_GROUP === "true";
+  if (chatType === "channel_dm") return env.RICH_MESSAGES_CHANNEL_DM === "true";
+  return false;
+}
+
+async function sendRichMessage(env, chatId, richMessage, extra = {}) {
+  const { __deleteAfterSeconds, __streamDraft, __progressiveReply, ...telegramExtra } = extra;
+  if (__streamDraft) {
+    try { await sendPrivateDraftPreview(env, chatId, draftTextFromRichMessage(richMessage)); } catch (error) { console.log("Private rich draft preview skipped", error?.message || "unknown error"); }
+  }
+  const result = await telegram(env, "sendRichMessage", {
+    chat_id: chatId,
+    rich_message: richMessage,
+    disable_notification: false,
+    ...telegramExtra,
+  });
+  if (__deleteAfterSeconds && result.result?.message_id) {
+    await queueDelete(env, chatId, result.result.message_id, __deleteAfterSeconds);
+  }
+  return result;
+}
+
+async function editRichMessage(env, chatId, messageId, richMessage, extra = {}) {
+  const { __deleteAfterSeconds, ...telegramExtra } = extra;
+  return telegram(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    rich_message: richMessage,
+    ...telegramExtra,
+  });
+}
+
 function secretaryEnabled(env) {
-  return env.SECRETARY_MODE_ENABLED === "true";
+  return runtimeSetting(env, "secretary", env.SECRETARY_MODE_ENABLED === "true");
 }
 
 function secretaryOwnerId(env) {
@@ -742,6 +965,15 @@ async function sendBusinessTyping(env, message) {
   }
 }
 
+function sendTyping(env, message) {
+  if (!message?.chat?.id) return Promise.resolve();
+  return telegram(env, "sendChatAction", {
+    chat_id: message.chat.id,
+    action: "typing",
+    ...directMessageExtra(message),
+  }).catch((error) => console.log("Typing indicator skipped", error?.message || "unknown error"));
+}
+
 async function allowSecretaryReply(env, message) {
   const connectionId = String(message.business_connection_id || "");
   const chatId = Number(message.chat?.id || 0);
@@ -775,6 +1007,52 @@ async function findSecretaryFaq(env, text) {
   const result = await env.DB.prepare("SELECT trigger,answer FROM secretary_faq ORDER BY LENGTH(trigger) DESC LIMIT 200").all();
   const match = (result.results || []).find((row) => normalizedText.includes(normalize(row.trigger)));
   return match?.answer ? String(match.answer) : null;
+}
+
+function faqMessageOptions(answer) {
+  const urls = [...String(answer || "").matchAll(/https?:\/\/[^\s<>]+/giu)].map((match) => match[0].replace(/[),.!?]+$/gu, ""));
+  const uniqueUrls = [...new Set(urls)];
+  if (!uniqueUrls.length) return {};
+  return {
+    reply_markup: {
+      inline_keyboard: uniqueUrls.map((url, index) => [{
+        text: url.includes("play.google.com") ? "📲 Wow Reader Download" : `🔗 Link ${index + 1}`,
+        url,
+      }]),
+    },
+  };
+}
+
+function faqDisplayText(answer) {
+  return String(answer || "")
+    .replace(/https?:\/\/[^\s<>]+/giu, "")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+}
+
+async function sendFaqResponse(env, message, answer, cleanup = {}) {
+  const chatId = message.chat.id;
+  const chatType = message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private");
+  const mention = ["group", "supergroup"].includes(message.chat?.type) ? userMention(message.from) : "";
+  const text = faqDisplayText(answer) || "အဖြေကို ကြည့်ရန် အောက်က link ကို နှိပ်ပါရှင်။";
+  const urls = [...String(answer || "").matchAll(/https?:\/\/[^\s<>]+/giu)].map((match) => match[0].replace(/[),.!?]+$/gu, ""));
+  const uniqueUrls = [...new Set(urls)];
+  if (richSearchEnabled(env, chatType)) {
+    try {
+      const blocks = [{ type: "heading", size: 2, text: mention ? richMentionText(mention, "✅ အဖြေ") : "✅ အဖြေ" }];
+      blocks.push({ type: "paragraph", text });
+      for (const [index, url] of uniqueUrls.entries()) {
+        const isChannelDm = /t\.me\/.+\?direct/iu.test(url);
+        const label = isChannelDm ? "📨 Channel Direct Message ဖွင့်ရန်" : (url.includes("play.google.com") ? "📲 Wow Reader Download" : `🔗 Link ${index + 1} ဖွင့်ရန်`);
+        blocks.push({ type: "buttons", align: "left", buttons: [{ text: label, url }] });
+      }
+      return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+    } catch (error) {
+      console.error("Rich FAQ response failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const prefix = mention ? `${mention} ` : "";
+  return sendMessage(env, chatId, `${prefix}${escapeHtml(text)}`, { ...cleanup, ...faqMessageOptions(answer) });
 }
 
 const SECRETARY_FALLBACKS = {
@@ -812,7 +1090,7 @@ function secretaryFallback(message) {
 }
 
 async function sendBusinessBookResults(env, message, query, rows) {
-  const visible = rows.slice(0, 10);
+  const visible = rows.slice(0, BOOK_RESULTS_PER_PAGE);
   const lines = [`<b>📚 ${escapeHtml(query)}</b> နဲ့ ကိုက်ညီတဲ့ စာအုပ် ${rows.length} အုပ် တွေ့ပါတယ်ရှင်။`, "အောက်က ခလုတ်ကနေ တိုက်ရိုက်ဖွင့်ကြည့်နိုင်ပါတယ်။"];
   const buttons = [];
   visible.forEach((row, index) => {
@@ -901,6 +1179,262 @@ async function groqSecretaryReply(env, text, catalogContext = "") {
   return "";
 }
 
+async function groupMentionGeminiReply(env, text) {
+  if (!env.AI_API_KEY) return "";
+  const endpoint = env.AI_API_URL || "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` },
+      body: JSON.stringify({
+        model: env.AI_MODEL || "gemini-3.8-flash",
+        temperature: 0.35,
+        max_tokens: 900,
+        messages: [
+          { role: "system", content: "You are a helpful Burmese-speaking group assistant. Give a complete but compact answer, not a fragment. For a broad question such as 'ebook အကြောင်း', explain what an ebook is, EPUB and PDF differences, device/app compatibility, key advantages or limitations, and a practical recommendation in 3-5 short points or paragraphs. Finish every sentence and do not stop halfway. Do not claim to know private information. Do not invent book availability or links; the catalog search handles books separately. This mode accepts text only and must not process or request images, videos, documents, audio, stickers, or other media. Return only the answer text without meta-commentary or Markdown markers." },
+          { role: "user", content: String(text || "").slice(0, 4000) },
+        ],
+      }),
+    });
+    if (!response.ok) {
+      console.log("Group Gemini AI skipped", response.status);
+      return "";
+    }
+    const payload = await response.json();
+    return String(payload?.choices?.[0]?.message?.content || "").trim().slice(0, 3500);
+  } catch (error) {
+    console.log("Group Gemini AI failed", error?.message || "unknown error");
+    return "";
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function plainAiText(answer) {
+  return String(answer || "")
+    .replace(/\*\*(.+?)\*\*/gu, "$1")
+    .replace(/^#{1,6}\s*/gmu, "")
+    .replace(/^\s*[*-]\s+/gmu, "• ")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim()
+    .slice(0, 3800);
+}
+
+function buildRichAiMessage(answer) {
+  const lines = String(answer || "").replace(/\r/gu, "").split("\n");
+  const blocks = [];
+  const urls = new Set();
+  let paragraph = [];
+  let listItems = [];
+  let listType = "1";
+  const flushParagraph = () => {
+    const text = paragraph.join("\n").trim();
+    if (text) blocks.push({ type: "paragraph", text });
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    blocks.push({
+      type: "list",
+      items: listItems.map((text, index) => ({
+        blocks: [{ type: "paragraph", text }],
+        ...(listType === "1" ? { value: index + 1, type: "1" } : {}),
+      })),
+    });
+    listItems = [];
+  };
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    for (const match of line.matchAll(/https?:\/\/[^\s<>]+/giu)) urls.add(match[0].replace(/[),.!?]+$/gu, ""));
+    if (!line) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    const heading = line.match(/^#{1,3}\s+(.+)$/u);
+    const bullet = line.match(/^(?:[-*•])\s+(.+)$/u);
+    const numbered = line.match(/^\d+[.)]\s+(.+)$/u);
+    const quote = line.match(/^>\s?(.*)$/u);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "heading", size: heading[0].startsWith("# ") ? 2 : 3, text: heading[1].trim() });
+    } else if (bullet || numbered) {
+      flushParagraph();
+      if (numbered && listType !== "1") flushList();
+      if (bullet && listType !== "bullet") { flushList(); listType = "bullet"; }
+      if (numbered) listType = "1";
+      listItems.push((bullet || numbered)[1].trim());
+    } else if (quote) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "blockquote", blocks: [{ type: "paragraph", text: quote[1].trim() }] });
+    } else {
+      flushList();
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+  flushList();
+  if (!blocks.length) blocks.push({ type: "paragraph", text: String(answer || "") });
+  if (urls.size) {
+    blocks.push({ type: "buttons", align: "left", buttons: [...urls].slice(0, 4).map((url, index) => ({ text: url.includes("play.google.com") ? "📲 App ဖွင့်ရန်" : `🔗 Link ${index + 1}`, url })) });
+  }
+  return { blocks, is_rtl: false };
+}
+
+async function streamGroupMentionGeminiReply(env, message, text, cleanup = {}) {
+  const isGroup = ["group", "supergroup"].includes(message?.chat?.type);
+  const enabled = isGroup
+    ? runtimeSetting(env, "group_ai", env.GROUP_AI_ENABLED === "true") && env.GROUP_AI_MENTION_ONLY === "true"
+    : message?.chat?.is_direct_messages
+      ? runtimeSetting(env, "channel_ai", env.CHANNEL_DM_AI_ENABLED === "true")
+      : message?.chat?.type === "private" && runtimeSetting(env, "dm_ai", env.DM_AI_ENABLED === "true");
+  if (!enabled || !env.AI_API_KEY) return null;
+  const endpoint = env.AI_API_URL || "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  let sent = null;
+  let answer = "";
+  let lastEditAt = 0;
+  let lastShown = "";
+  const editProgress = async (force = false) => {
+    if (!answer || (!force && answer.length - lastShown.length < 32 && Date.now() - lastEditAt < 700)) return;
+    if (!sent?.result?.message_id) {
+      sent = await sendMessage(env, message.chat.id, escapeHtml(answer), cleanup);
+    } else {
+      await editMessage(env, message.chat.id, sent.result.message_id, escapeHtml(answer));
+    }
+    lastShown = answer;
+    lastEditAt = Date.now();
+  };
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` },
+      body: JSON.stringify({
+        model: env.AI_MODEL || "gemini-3.6-flash",
+        temperature: 0.35,
+        max_tokens: 900,
+        stream: true,
+        messages: [
+          { role: "system", content: "You are a helpful Burmese-speaking group assistant. Answer the user's text question naturally, clearly, and with enough useful detail. For educational questions such as ebook formats, explain the main formats, device/app compatibility, strengths, limitations, and a practical recommendation. Use short paragraphs or bullets when helpful, but do not be overly brief. Do not claim to know private information. Do not invent book availability or links; the catalog search handles books separately. This mode accepts text only and must not process or request images, videos, documents, audio, stickers, or other media. Return only the answer text without meta-commentary." },
+          { role: "user", content: String(text || "").slice(0, 4000) },
+        ],
+      }),
+    });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let sawDelta = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split(/\r?\n/gu);
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const delta = String(JSON.parse(data)?.choices?.[0]?.delta?.content || "");
+          if (delta) {
+            sawDelta = true;
+            answer += delta;
+            await editProgress();
+          }
+        } catch {}
+      }
+      if (done) break;
+    }
+    await editProgress(true);
+    if (sent?.result?.message_id && answer.trim()) {
+      try {
+        await editRichMessage(env, message.chat.id, sent.result.message_id, buildRichAiMessage(answer));
+      } catch (error) {
+        console.log("Rich AI final render skipped", error?.message || "unknown error");
+      }
+    }
+    return sawDelta && answer.trim() ? answer.trim().slice(0, 3500) : null;
+  } catch (error) {
+    console.log("Group Gemini streaming failed", error?.message || "unknown error");
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function streamPrivateAiReply(env, message, text, cleanup = {}) {
+  if (message?.chat?.type !== "private" || !runtimeSetting(env, "dm_ai", env.DM_AI_ENABLED === "true") || !env.AI_API_KEY) return null;
+  const endpoint = env.AI_API_URL || "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  const draftId = Math.max(1, Math.floor(Date.now() % 2000000000));
+  let answer = "";
+  let buffer = "";
+  let lastDraft = "";
+  let lastDraftAt = 0;
+  const publishDraft = async (force = false) => {
+    const rendered = escapeHtml(plainAiText(answer)).slice(0, 4096);
+    if (!rendered || (!force && rendered === lastDraft) || (!force && rendered.length - lastDraft.length < 16 && Date.now() - lastDraftAt < 500)) return;
+    await telegram(env, "sendMessageDraft", { chat_id: message.chat.id, draft_id: draftId, text: rendered, parse_mode: "HTML" });
+    lastDraft = rendered;
+    lastDraftAt = Date.now();
+  };
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` },
+      body: JSON.stringify({
+        model: env.AI_MODEL || "gemini-3.6-flash",
+        temperature: 0.35,
+        max_tokens: 900,
+        stream: true,
+        messages: [
+          { role: "system", content: "You are a helpful Burmese-speaking assistant. Answer the user's text question naturally, clearly, and with enough useful detail. Use short paragraphs or bullets when helpful. Do not invent private facts, book availability, or links. This mode accepts text only. Return only the answer text without meta-commentary or Markdown markers." },
+          { role: "user", content: String(text || "").slice(0, 4000) },
+        ],
+      }),
+    });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split(/\r?\n/gu);
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const delta = String(JSON.parse(data)?.choices?.[0]?.delta?.content || "");
+          if (delta) {
+            answer += delta;
+            await publishDraft(false);
+          }
+        } catch {}
+      }
+      if (done) break;
+    }
+    await publishDraft(true);
+    if (!answer.trim()) return null;
+    return sendMessage(env, message.chat.id, escapeHtml(plainAiText(answer)), { ...cleanup, __streamDraft: false });
+  } catch (error) {
+    console.log("Private AI streaming failed", error?.message || "unknown error");
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function probeAiProvider(endpoint, key, model) {
   if (!key) return "မထည့်ရသေးပါ";
   const controller = new AbortController();
@@ -920,6 +1454,61 @@ async function probeAiProvider(endpoint, key, model) {
     return error?.name === "AbortError" ? "timeout" : `${error?.name || "error"}`;
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+async function workerUsageToday(env) {
+  const accountTag = String(env.CF_ACCOUNT_ID || "").trim();
+  const token = String(env.CF_ANALYTICS_API_TOKEN || "").trim();
+  if (!accountTag || !token) throw new Error("Cloudflare metrics credentials are not configured");
+  const end = new Date();
+  const start = new Date(end);
+  start.setUTCHours(0, 0, 0, 0);
+  const query = `query GetWorkersUsage($accountTag: string, $datetimeStart: string, $datetimeEnd: string, $scriptName: string) {
+    viewer { accounts(filter: {accountTag: $accountTag}) {
+      workersInvocationsAdaptive(limit: 10000, filter: {scriptName: $scriptName, datetime_geq: $datetimeStart, datetime_leq: $datetimeEnd}) {
+        sum { requests errors subrequests }
+      }
+    } }
+  }`;
+  const response = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ query, variables: { accountTag, datetimeStart: start.toISOString(), datetimeEnd: end.toISOString(), scriptName: "gemini-telegram-webhook" } }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.errors?.length) throw new Error(payload.errors?.[0]?.message || `Cloudflare metrics HTTP ${response.status}`);
+  const rows = payload?.data?.viewer?.accounts?.[0]?.workersInvocationsAdaptive || [];
+  const totals = rows.reduce((sum, item) => {
+    sum.requests += Number(item?.sum?.requests || 0);
+    sum.errors += Number(item?.sum?.errors || 0);
+    sum.subrequests += Number(item?.sum?.subrequests || 0);
+    return sum;
+  }, { requests: 0, errors: 0, subrequests: 0 });
+  return { ...totals, limit: Number(env.WORKER_DAILY_REQUEST_LIMIT || 100000), updatedAt: end.toISOString() };
+}
+
+async function checkWorkerUsageAlert(env) {
+  const ownerId = adminId(env);
+  if (!ownerId) return;
+  try {
+    const usage = await workerUsageToday(env);
+    const day = usage.updatedAt.slice(0, 10);
+    const ratio = usage.limit ? usage.requests / usage.limit : 0;
+    const level = ratio >= 1 ? 100 : ratio >= 0.9 ? 90 : ratio >= 0.8 ? 80 : 0;
+    const previous = await env.DB.prepare("SELECT alert_day,alert_level FROM worker_usage_alerts WHERE id=1").first();
+    const previousLevel = previous?.alert_day === day ? Number(previous.alert_level || 0) : 0;
+    if (level <= 0 || level <= previousLevel) {
+      await env.DB.prepare("INSERT INTO worker_usage_alerts(id,alert_day,alert_level,updated_at) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET alert_day=excluded.alert_day,updated_at=excluded.updated_at")
+        .bind(day, previous?.alert_day === day ? previousLevel : 0, Math.floor(Date.now() / 1000)).run();
+      return;
+    }
+    const label = level === 100 ? "ပြည့်သွားပါပြီ" : `${level}% ရောက်ပါပြီ`;
+    await sendMessage(env, ownerId, `<b>⚠️ Cloudflare Worker Limit Alert</b>\n\nယနေ့ Worker request အသုံးပြုမှု <b>${label}</b>။\n📨 အသုံးပြုပြီး: <b>${usage.requests.toLocaleString()}</b> / <b>${usage.limit.toLocaleString()}</b>\n✅ ကျန်ရှိ: <b>${Math.max(0, usage.limit - usage.requests).toLocaleString()}</b> requests\n📅 UTC နေ့စွဲ: <code>${day}</code>${level === 100 ? "\n\nWorker limit ပြည့်သွားရင် Cloudflare က request ကို Error 1027 ပြန်နိုင်ပါတယ်။" : "\n\nLimit မပြည့်ခင် အသုံးပြုမှုကို လျှော့ချဖို့ စစ်ဆေးပေးပါ။"}`);
+    await env.DB.prepare("INSERT INTO worker_usage_alerts(id,alert_day,alert_level,updated_at) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET alert_day=excluded.alert_day,alert_level=excluded.alert_level,updated_at=excluded.updated_at")
+      .bind(day, level, Math.floor(Date.now() / 1000)).run();
+  } catch (error) {
+    console.error("Worker usage alert check failed", error?.message || "unknown error");
   }
 }
 
@@ -1460,7 +2049,7 @@ async function findClosestBooks(env, query, limit = 3) {
     .map((item) => item.row);
 }
 
-async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "") {
+async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "", chatType = "private") {
   const suggestions = await findClosestBooks(env, query);
   if (!suggestions.length) return null;
   const token = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
@@ -1469,9 +2058,28 @@ async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, stored, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Fuzzy search session persistence skipped", error?.message || "unknown error"));
-  const lines = [`🔎 <b>${escapeHtml(query)}</b> နဲ့ အနီးစပ်ဆုံးတွေ့တာရှိပါတယ်ရှင်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "အနီးစပ်ဆုံးစာအုပ်ကို ရွေးပေးပါရှင်။"];
+  const lines = [`🔎 <b>${escapeHtml(query)}</b> ကို Catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`, `အနီးစပ်ဆုံး စာအုပ်တွေကို အောက်မှာ ပြထားပါတယ်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "မှန်ကန်တဲ့ စာအုပ်ကို ရွေးပေးပါရှင်။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပေးပါ။"];
   const buttons = suggestions.map((row, index) => [{ text: `${index + 1}. ${`${row.title || "စာအုပ်"} - ${row.author || "စာရေးသူမသိ"}`.slice(0, 58)}`, callback_data: `fuzzy:yes:${token}:${index}` }]);
   buttons.push([{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }]);
+  if (richSearchEnabled(env, chatType)) {
+    try {
+      const blocks = [
+        { type: "heading", size: 2, text: mention ? richMentionText(mention, `🔎 ${query}`) : `🔎 ${query}` },
+        { type: "paragraph", text: "ဒီစာအုပ်နာမည်ကို Catalog ထဲမှာ အတိအကျ မတွေ့သေးပါဘူးရှင်။ အနီးစပ်ဆုံးစာအုပ်တွေကို ပြထားပါတယ်။" },
+      ];
+      suggestions.forEach((row, index) => {
+        const title = String(row.title || "စာအုပ်");
+        const author = String(row.author || "စာရေးသူမသိ");
+        blocks.push({ type: "paragraph", text: `📖 ${index + 1}. ${title} — ${author}${row.category ? `\n🏷️ ${row.category}` : ""}` });
+        blocks.push({ type: "buttons", align: "left", buttons: [{ text: `${index + 1}. ${`${title} - ${author}`.slice(0, 58)}`, callback_data: `fuzzy:yes:${token}:${index}` }] });
+      });
+      blocks.push({ type: "paragraph", text: "မှန်ကန်တဲ့စာအုပ်ကို ရွေးပါ။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပါ။" });
+      blocks.push({ type: "buttons", align: "center", buttons: [{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }] });
+      return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+    } catch (error) {
+      console.error("Rich fuzzy suggestion failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
   return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${lines.join("\n")}`, { ...cleanup, reply_markup: { inline_keyboard: buttons } });
 }
 
@@ -1490,7 +2098,7 @@ async function handleInlineQuery(env, inlineQuery) {
 
   try {
     const books = await searchBooks(env, query);
-    const results = books.slice(0, 20).map((book, index) => {
+    const results = books.slice(0, BOOK_RESULTS_INLINE_LIMIT).map((book, index) => {
       const title = String(book.title || "စာအုပ်").trim();
       const author = String(book.author || "").trim();
       const result = {
@@ -1555,6 +2163,14 @@ async function searchExactBook(env, query) {
 function shouldUseSmartSearch(text, isGroup, botMentioned, replyTarget) {
   if (isGroup && !botMentioned && replyTarget?.from?.is_bot !== true) return false;
   return /စာအုပ်|စာရေးသူ|စာရေးတဲ့|review|အညွှန်း|epub|pdf|file|ဖိုင်|ရှိ|ရှာ|ဖတ်|ရေးတဲ့|ရေးသော|ဘယ်|လိုချင်|အကြောင်း|ပြောပြ|သမိုင်း|ဘဝ|about|who|what/iu.test(String(text || ""));
+}
+
+function shouldOfferGroupFuzzy(text, natural, botMentioned, replyTarget) {
+  if (botMentioned || replyTarget?.from?.is_bot === true) return true;
+  // A normal group message must not trigger search just because it contains
+  // generic words such as "ရှိလား" or "စာအုပ်". Non-mentioned fuzzy search is
+  // allowed only when extractNaturalSearchQuery identified a real query.
+  return Boolean(natural?.query && natural.query.length >= 2);
 }
 
 async function interpretCatalogQuery(env, text) {
@@ -1678,15 +2294,82 @@ async function answerBookInfo(env, chatId, query, cleanup = {}) {
   }
 }
 
-async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = false, token = "", editMessageId = null, mention = "", introIndex = null, prefetchedRows = null, formatRequest = "") {
+function richMentionText(mention, query) {
+  const match = String(mention || "").match(/tg:\/\/user\?id=(\d+)[^>]*>([^<]+)<\/a>/u);
+  if (!match) return `${String(mention || "")}${query}`;
+  const userId = Number(match[1]);
+  const label = match[2];
+  const username = label.startsWith("@") ? label.slice(1) : "";
+  return [
+    { type: "text_mention", text: `${label} ရေ၊ `, user: { id: userId, ...(username ? { username } : {}) } },
+    query,
+  ];
+}
+
+function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token) {
+  const pageSize = BOOK_RESULTS_PER_PAGE;
+  const visible = rows.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const blocks = [
+    { type: "heading", size: 2, text: mention ? richMentionText(mention, query) : query },
+    { type: "paragraph", text: followUp },
+  ];
+  if (formatRequest === "pdf") blocks.push({ type: "paragraph", text: "PDF မဟုတ်ဘဲ EPUB format နဲ့ပဲ ရှိပါတယ်ရှင်။ အောက်က button ကနေ ဖွင့်ကြည့်လို့ရပါတယ်။" });
+  blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
+  visible.forEach((row, index) => {
+    const number = safePage * pageSize + index + 1;
+    const title = String(row.title || "ခေါင်းစဉ်မရှိ");
+    const author = String(row.author || "");
+    const category = String(row.category || "");
+    blocks.push({ type: "paragraph", text: `${number}. ${title}${author ? ` — ${author}` : ""}${category ? `\n🏷️ ${category}` : ""}` });
+    if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
+  });
+  if (pageCount > 1) {
+    const buttons = [];
+    if (safePage > 0) buttons.push({ text: "⬅️ နောက်ပြန်", callback_data: `search:${token}:${safePage - 1}` });
+    if (safePage < pageCount - 1) buttons.push({ text: "ရှေ့ဆက် ➡️", callback_data: `search:${token}:${safePage + 1}` });
+    if (buttons.length) blocks.push({ type: "buttons", align: "center", buttons });
+  }
+  // Burmese is written left-to-right; enabling RTL makes Telegram align the
+  // paragraphs to the right while leaving the rich buttons on the left.
+  return { blocks, is_rtl: false };
+}
+
+function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize) {
+  const visible = items.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const blocks = [
+    { type: "heading", size: 2, text: kind === "authors" ? `✍️ စာရေးသူစာရင်း (${items.length} ဦး)` : `📚 စာအုပ်စာရင်း (${items.length} အုပ်)` },
+    { type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` },
+  ];
+  visible.forEach((row, index) => {
+    const number = safePage * pageSize + index + 1;
+    if (kind === "authors") {
+      blocks.push({ type: "paragraph", text: `${number}. ${String(row.author || "စာရေးသူမသိ")} — စာအုပ် ${row.count} အုပ်` });
+    } else {
+      const title = String(row.title || "ခေါင်းစဉ်မရှိ");
+      const details = `${number}. ${title}${row.author ? ` — ${row.author}` : ""}${row.category ? `\n🏷️ ${row.category}` : ""}`;
+      blocks.push({ type: "paragraph", text: details });
+      if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
+    }
+  });
+  if (pageCount > 1) {
+    const buttons = [];
+    if (safePage > 0) buttons.push({ text: "⬅️ နောက်ပြန်", callback_data: `catalog:${kind}:${safePage - 1}` });
+    if (safePage < pageCount - 1) buttons.push({ text: "ရှေ့ဆက် ➡️", callback_data: `catalog:${kind}:${safePage + 1}` });
+    if (buttons.length) blocks.push({ type: "buttons", align: "center", buttons });
+  }
+  return { blocks, is_rtl: false };
+}
+
+async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = false, token = "", editMessageId = null, mention = "", introIndex = null, prefetchedRows = null, formatRequest = "", chatType = "private") {
   const rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
   if (!rows.length) {
     const name = `<b>${escapeHtml(query)}</b>`;
-    const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention);
+    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} ကို Channel Direct Message catalog ထဲမှာ မရှိသေးပါဘူးရှင်။`, cleanup);
+    const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention, chatType);
     if (fuzzy) return fuzzy;
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${name} — ${nextNoResult(chatId)}`, cleanup);
   }
-  const pageSize = 10;
+  const pageSize = BOOK_RESULTS_PER_PAGE;
   const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
   const safePage = Math.max(0, Math.min(Number(page) || 0, pageCount - 1));
   const visible = rows.slice(safePage * pageSize, (safePage + 1) * pageSize);
@@ -1714,6 +2397,16 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     buttons.push(nav);
   }
   const payload = { ...cleanup, reply_markup: { inline_keyboard: buttons } };
+  if (richSearchEnabled(env, chatType)) {
+    const richMessage = buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token);
+    try {
+      return editMessageId
+        ? await editRichMessage(env, chatId, editMessageId, richMessage)
+        : await sendRichMessage(env, chatId, richMessage, cleanup);
+    } catch (error) {
+      console.error("Rich search message failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
   return editMessageId ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload) : sendMessage(env, chatId, lines.join("\n"), payload);
 }
 
@@ -1728,11 +2421,11 @@ async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speak
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, storedQuery, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Search session persistence skipped", error?.message || "unknown error"));
-  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, null, mention, introIndex, rows, formatRequest);
+  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, null, mention, introIndex, rows, formatRequest, speaker?.chatType || "private");
 }
 
-async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null) {
-  const pageSize = 20;
+async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null, chatType = "private") {
+  const pageSize = ["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE;
   let items;
   if (kind === "authors") {
     const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,raw_text FROM books WHERE author<>'' ORDER BY author LIMIT 2000").all();
@@ -1780,10 +2473,20 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
     buttons.push(navigation);
   }
   const payload = { ...cleanup, ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}) };
+  if (richSearchEnabled(env, chatType)) {
+    try {
+      const richMessage = buildRichCatalogPage(kind, items, safePage, pageCount, pageSize);
+      return editMessageId
+        ? await editRichMessage(env, chatId, editMessageId, richMessage)
+        : await sendRichMessage(env, chatId, richMessage, cleanup);
+    } catch (error) {
+      console.error("Rich catalog page failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
   return editMessageId ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload) : sendMessage(env, chatId, lines.join("\n"), payload);
 }
 
-async function categoryPage(env, chatId, cleanup = {}) {
+async function categoryPage(env, chatId, cleanup = {}, chatType = "private") {
   const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,raw_text FROM books").all();
   const counts = new Map();
   let total = 0;
@@ -1812,6 +2515,22 @@ async function categoryPage(env, chatId, cleanup = {}) {
     lines.push(`${index + 1}. <b>${escapeHtml(item.display)}</b> — <b>${item.count}</b> အုပ် <code>${bar}</code>`);
   });
   lines.push(``, `ရှာရန် — <code>/search ရသ</code> သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။`);
+  if (richSearchEnabled(env, chatType)) {
+    try {
+      const blocks = [
+        { type: "heading", size: 2, text: "🏷️ စာအုပ်အမျိုးအစား စာရင်း" },
+        { type: "paragraph", text: `စာအုပ်စုစုပေါင်း — ${total} အုပ်\nအမျိုးအစားစုစုပေါင်း — ${items.length} မျိုး` },
+      ];
+      items.forEach((item, index) => {
+        const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
+        blocks.push({ type: "paragraph", text: `${index + 1}. ${item.display} — ${item.count} အုပ် ${bar}` });
+      });
+      blocks.push({ type: "paragraph", text: "ရှာရန် — /search ရသ သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။" });
+      return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+    } catch (error) {
+      console.error("Rich category page failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
   return sendMessage(env, chatId, lines.join("\n"), cleanup);
 }
 
@@ -1938,7 +2657,7 @@ async function setGroupRules(env, chatId, rules) {
 
 async function handleGuardianCommand(env, message, command, args, reply) {
   if (!isGroupMessage(message)) return false;
-  if (command === "/rules") {
+  if (command === "/users") {
     const rules = await groupRules(env, message.chat.id);
     return Boolean(await reply(rules ? `<b>📜 ${escapeHtml(message.chat.title || "Group")} စည်းကမ်းများ</b>\n\n${escapeHtml(rules)}` : "📜 ဒီ group မှာ စည်းကမ်းစာ မသတ်မှတ်ရသေးပါဘူးရှင်။"));
   }
@@ -2019,6 +2738,7 @@ function foreignScriptMatch(text) {
   const scripts = [
     { name: "တရုတ်", pattern: /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/gu },
     { name: "ရုရှား", pattern: /[\u0400-\u04ff]/gu },
+    { name: "အာရဗီ", pattern: /[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]/gu },
     { name: "မွန်ဂိုလီးယား", pattern: /[\u1800-\u18af]/gu },
   ];
   for (const script of scripts) {
@@ -2043,6 +2763,10 @@ async function autoBanForeignScriptMessage(env, message) {
   try {
     await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: message.from.id, revoke_messages: true });
     await auditAction(env, message, "auto_ban_foreign_script", message.from.id, `${match.name}; ${match.count} characters`);
+    const displayName = [message.from.first_name, message.from.last_name].filter(Boolean).join(" ") || message.from.username || "User";
+    const userLabel = `<a href="tg://user?id=${message.from.id}">${escapeHtml(displayName)}</a>`;
+    const accountInfo = `👤 အကောင့်: ${userLabel}\n🆔 ID: <code>${escapeHtml(message.from.id)}</code>\n${message.from.username ? `🔹 Username: <code>@${escapeHtml(message.from.username)}</code>` : "🔹 Username: <i>မရှိပါ</i>"}`;
+    await sendMessage(env, message.chat.id, `🚫 <b>Spam Account ဖြစ်ပါတယ်</b>\n${accountInfo}\n\n${escapeHtml(match.name)} စာသားပါ message ပို့ထားလို့ message ကို ဖျက်ပြီး group မှ ban လုပ်လိုက်ပါတယ်။`);
   } catch (error) {
     console.log("Foreign-script auto-ban failed", error?.message || "unknown error");
   }
@@ -2234,6 +2958,7 @@ async function enforceForwardPolicy(env, message) {
   if (!isGroupMessage(message) || !message.from || await hasGroupAdminPrivilege(env, message)) return false;
   const origin = forwardedChat(message);
   const originUsername = String(origin?.username || "").toLowerCase();
+  const isForwarded = Boolean(message.forward_origin || message.forward_from_chat || message.forward_from || message.is_automatic_forward);
   const text = `${message.text || ""}\n${message.caption || ""}`;
   const links = text.match(/https?:\/\/[^\s<>()]+/gi) || [];
   const telegramLinks = links.filter((link) => /(?:https?:\/\/)?(?:www\.)?t\.me\//i.test(link));
@@ -2241,27 +2966,32 @@ async function enforceForwardPolicy(env, message) {
   const hasOtherTelegramLink = telegramLinks.some((link) => !telegramPathAllowed(link));
   const linkResults = await Promise.all(links.map(async (link) => ({ link, allowed: await linkAllowed(env, link) })));
   const hasDisallowedLink = linkResults.some((item) => !item.allowed);
+  const hasLinks = links.length > 0;
+  const allLinksAllowed = hasLinks && linkResults.every((item) => item.allowed);
   const allowedBookRForward = Boolean(origin && originUsername === "thebookr");
-  // An allowed external link remains allowed even when the message was forwarded
-  // from another channel. Keep blocking unrelated channel forwards and links.
-  if (allowedBookRForward || (!hasOtherTelegramLink && !hasDisallowedLink)) return false;
+  // TheBookR forwards and messages containing only allowlisted links are allowed.
+  // Other forwards are removed.
+  if (allLinksAllowed) return false;
+  if (!isForwarded && !hasOtherTelegramLink && !hasDisallowedLink) return false;
+  if (allowedBookRForward && !hasOtherTelegramLink && !hasDisallowedLink) return false;
   try { await telegram(env, "deleteMessage", { chat_id: message.chat.id, message_id: message.message_id }); } catch (error) { console.log("Policy delete failed", error?.message || "unknown error"); }
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare("INSERT INTO forward_violations(group_chat_id,user_id,count,last_violation) VALUES(?,?,1,?) ON CONFLICT(group_chat_id,user_id) DO UPDATE SET count=count+1,last_violation=excluded.last_violation")
     .bind(message.chat.id, message.from.id, now).run();
   const violation = await env.DB.prepare("SELECT count FROM forward_violations WHERE group_chat_id=? AND user_id=?").bind(message.chat.id, message.from.id).first();
   const count = Number(violation?.count || 1);
-  const userLabel = message.from.username ? `@${message.from.username}` : `<a href="tg://user?id=${message.from.id}">${message.from.first_name || "User"}</a>`;
+  const displayName = [message.from.first_name, message.from.last_name].filter(Boolean).join(" ") || message.from.username || "User";
+  const userLabel = `<a href="tg://user?id=${message.from.id}">${escapeHtml(displayName)}</a>`;
+  const accountInfo = `👤 အကောင့်: ${userLabel}\n🆔 ID: <code>${escapeHtml(message.from.id)}</code>\n${message.from.username ? `🔹 Username: <code>@${escapeHtml(message.from.username)}</code>` : "🔹 Username: <i>မရှိပါ</i>"}`;
   await auditAction(env, message, "unauthorized_forward_deleted", message.from.id, `${count}/4`);
   if (count >= 4) {
     try {
       await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: message.from.id, revoke_messages: true });
-      await telegram(env, "unbanChatMember", { chat_id: message.chat.id, user_id: message.from.id, only_if_banned: true });
-      await auditAction(env, message, "user_removed_after_four_violations", message.from.id, "four-strike forward policy");
-      await sendMessage(env, message.chat.id, `🚫 ${userLabel} ကို ခွင့်မပြုထားတဲ့ Telegram forward ${count} ကြိမ်ကြောင့် group မှ ဖယ်ရှားလိုက်ပါပြီ။`);
+      await auditAction(env, message, "user_banned_after_four_violations", message.from.id, "four-strike forward policy");
+      await sendMessage(env, message.chat.id, `🚫 <b>စည်းကမ်းချိုးဖောက်မှု — Ban လုပ်ပြီးပါပြီ</b>\n${accountInfo}\n\nခွင့်မပြုထားတဲ့ forward/link ကို ${count} ကြိမ် ပို့ထားလို့ group မှ ဖယ်ရှားပြီး ban လုပ်ထားပါတယ်။ ပြန်ဝင်လို့မရတော့ပါ။`);
     } catch (error) { console.log("Four-strike removal failed", error?.message || "unknown error"); }
   } else {
-    await sendMessage(env, message.chat.id, `⚠️ ${userLabel} ခွင့်မပြုထားတဲ့ Telegram channel/group link သို့မဟုတ် forward ဖြစ်လို့ ဖျက်လိုက်ပါတယ်။\nသတိပေးချက်: <b>${count}/4</b>\n4 ကြိမ်ပြည့်ရင် group မှ ဖယ်ရှားပါမယ်။\nခွင့်ပြုထားသော channel: https://t.me/TheBookR`);
+    await sendMessage(env, message.chat.id, `⚠️ <b>စည်းကမ်းချိုးဖောက်နေပါတယ်</b>\n${accountInfo}\n\nခွင့်မပြုထားတဲ့ bot/channel forward သို့မဟုတ် link ဖြစ်လို့ message ကို ဖျက်လိုက်ပါတယ်။\nသတိပေးချက်: <b>${count}/4</b>\n4 ကြိမ်ပြည့်ရင် group မှ ဖယ်ရှားပါမယ်။\nခွင့်ပြုထားသော source: https://t.me/TheBookR`);
   }
   return true;
 }
@@ -2275,6 +3005,12 @@ async function handleCommand(env, message) {
   const cleanup = { ...(isGroupMessage(message) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}), ...directMessageExtra(message) };
   const reply = (text, extra = {}) => sendMessage(env, chatId, text, { ...cleanup, ...extra });
   if (await handleGuardianCommand(env, message, command, args, reply)) return null;
+  if (["/settings", "/on", "/morningon", "/morningoff"].includes(command)) {
+    if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ Settings command တွေကို Bot owner က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
+    if (command === "/settings") return settingsMenu(env, message);
+    await setRuntimeSetting(env, "morning", command !== "/morningoff", message.from.id);
+    return reply(command === "/morningoff" ? "✅ Group Morning Greeting ကို ပိတ်ပြီးပါပြီ။" : "✅ Group Morning Greeting ကို ဖွင့်ပြီးပါပြီ။");
+  }
   if (command === "/refreshwebhook") {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို ပိုင်ရှင်က သီးသန့်စကားဝိုင်းကနေသာ အသုံးပြုနိုင်ပါတယ်။");
     try {
@@ -2292,42 +3028,77 @@ async function handleCommand(env, message) {
     const groq = await probeAiProvider("https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, env.GROQ_MODEL || "qwen/qwen3.8-27b");
     return reply(`<b>AI provider test</b>\nGemini: <code>${escapeHtml(gemini)}</code>\nGroq/Qwen: <code>${escapeHtml(groq)}</code>\nChatGPT: <code>${escapeHtml(openai)}</code>`);
   }
+  if (command === "/workerlimit" || command === "/workerusage") {
+    const allowed = message.chat.type === "private"
+      ? await isAdmin(env, message.from)
+      : await isAuthorizedGroupAdmin(env, message);
+    if (!allowed) return reply("ဒီ command ကို bot owner ဒါမှမဟုတ် group owner/admin ပဲ သုံးနိုင်ပါတယ်။");
+    try {
+      const usage = await workerUsageToday(env);
+      const remaining = Math.max(0, usage.limit - usage.requests);
+      const percent = usage.limit ? ((usage.requests / usage.limit) * 100).toFixed(2) : "0.00";
+      return reply(`<b>☁️ Cloudflare Worker ယနေ့အသုံးပြုမှု</b>\n\n📅 UTC နေ့စွဲ: <code>${usage.updatedAt.slice(0, 10)}</code>\n📨 Requests: <b>${usage.requests.toLocaleString()}</b> / <b>${usage.limit.toLocaleString()}</b>\n📊 အသုံးပြုပြီး: <b>${percent}%</b>\n✅ ကျန်ရှိ: <b>${remaining.toLocaleString()}</b> requests\n⚠️ Errors: <b>${usage.errors.toLocaleString()}</b>\n🔁 Subrequests: <b>${usage.subrequests.toLocaleString()}</b>\n\n<i>Free plan limit က account တစ်ခုလုံးအတွက် UTC သန်းခေါင်တိုင်း reset ဖြစ်ပါတယ်။ Cloudflare metrics update မှာ မိနစ်အနည်းငယ် နောက်ကျနိုင်ပါတယ်။</i>`);
+    } catch (error) {
+      console.error("Worker usage lookup failed", error?.message || "unknown error");
+      return reply("Cloudflare Worker usage ကို အခု မစစ်နိုင်သေးပါ။ Metrics API token/permission ကို စစ်ပေးပါရှင်။");
+    }
+  }
   if (command === "/start" || command === "/help") {
     return reply(`<b>📚 စာအုပ်ရှာဖွေရေး Bot — အသုံးပြုနည်း</b>
 
 <b>🔎 စာအုပ်ရှာရန်</b>
 <code>/search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
 <code>/find စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
-စာရေးသူ/စာအုပ်နာမည်ကို တိုက်ရိုက်ပို့ပြီးလည်း ရှာနိုင်ပါတယ်။
-<code>/authors</code> — စာရေးသူစာရင်း
-<code>/books</code> — စာအုပ်စာရင်း
+စာရေးသူ၊ စာအုပ်နာမည်၊ category ကို တိုက်ရိုက်ပို့ပြီးလည်း ရှာနိုင်ပါတယ်။
+စာလုံးပေါင်းနည်းနည်းမှားရင် အနီးစပ်ဆုံးစာအုပ်ကို အတည်ပြုရန် ပြပေးပါမယ်။
+<code>/authors</code> — စာရေးသူစာရင်း (တစ်မျက်နှာ ၁၀ ယောက်)
+<code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
 <code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
 <code>/stats</code> — catalog အခြေအနေ
+<code>/popular</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ
+
+<b>🤖 AI အမေးအဖြေ</b>
+Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို့မဟုတ် message အစမှာ <code>/</code> ခံပြီး မေးမှ AI ဖြေပါမယ်။ Bot ရဲ့အဖြေကို reply လုပ်ပြီး ဆက်မေးနိုင်ပါတယ်။ Member တစ်ယောက်နဲ့တစ်ယောက် reply လုပ်တာကို bot မဝင်ဖြေပါ။
+Bot DM နဲ့ Channel Direct Message မှာ စာအုပ်ရှာမေးခွန်းမဟုတ်တဲ့ စာသားမေးခွန်းကို AI ဖြေပါမယ်။
+User တစ်ယောက်လျှင် တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ်။ Bot owner က အကန့်အသတ်မရှိပါ။
+Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <code>/unlimit Telegram_ID</code> ဖြင့် user တချို့ကို unlimited ပြုလုပ်နိုင်ပြီး <code>/limit</code> ဖြင့် ပုံမှန် limit ပြန်ထားနိုင်ပါတယ်။
+ပုံ၊ video၊ file၊ voice၊ sticker များကို AI ဆီ မပို့ပါ။
 
 <b>💾 Offline အမေးအဖြေ (FAQ)</b>
-AI မလိုဘဲ အရင်သတ်မှတ်ထားတဲ့အဖြေကို ချက်ချင်းပြန်စေဖို့ သုံးပါတယ်။ Owner ရဲ့ private DM မှာပဲ သုံးနိုင်ပါတယ်။
+AI မလိုဘဲ သတ်မှတ်ထားတဲ့အဖြေကို ချက်ချင်းပြန်စေဖို့ သုံးပါတယ်။ FAQ အဖြေက Group၊ Bot DM၊ Channel DM အားလုံးမှာ အလုပ်လုပ်ပြီး ထည့်/ဖျက်ရန် owner private DM ကို သုံးပါ။
 <code>/faqadd မေးခွန်း | ပြန်ဖြေစေချင်တဲ့စာ</code>
 ဥပမာ — <code>/faqadd စာအုပ်ဖိုင်ရလား | ရပါတယ်ရှင်။ စာအုပ်နာမည်လေး ပြောပေးပါနော်။</code>
 <code>/faqlist</code> — ထည့်ထားတဲ့ FAQ အားလုံးကြည့်ရန်
 <code>/faqdel ID</code> — FAQ ဖျက်ရန် (ဥပမာ <code>/faqdel 3</code>)
 <code>/faq</code> — <code>/faqadd</code> နဲ့ အတူတူ
 
+<b>📖 EPUB ဖတ်ရန်</b>
+Android ဖုန်းမှာ EPUB ကို download လုပ်ပြီး Wow Reader နဲ့ ဖတ်နိုင်ပါတယ်။
+<a href="https://play.google.com/store/apps/details?id=com.whisper.wowreader">📲 Wow Reader Download</a>
+
 <b>👤 Owner/Admin</b>
 <code>/myid</code> — ကိုယ့် Telegram ID ကြည့်ရန်
 <code>/id</code> — Member message ကို reply လုပ်ပြီး member ID ကြည့်ရန်
 <code>/gpid</code> — ဒီ group ရဲ့ Telegram ID ကြည့်ရန်
 <code>/aicheck</code> — Gemini/Groq/ChatGPT status စစ်ရန်
+<code>/workerlimit</code> — Cloudflare Worker ယနေ့ request limit/အသုံးပြုမှု စစ်ရန်
 <code>/refreshwebhook</code> — webhook refresh လုပ်ရန်
 <code>/add ID သို့မဟုတ် @username</code> — bot admin ထည့်ရန်
 <code>/add စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code> — စာအုပ်ထည့်ရန်
 <code>/admins</code> — bot admin စာရင်း
 <code>/usercount</code> / <code>/users</code> — user အရေအတွက်
+<code>/block ID သို့မဟုတ် @username</code> — Bot အသုံးပြုခွင့်ပိတ်ရန်
+<code>/unblock ID သို့မဟုတ် @username</code> — Bot block ပြန်ဖွင့်ရန်
+<code>/blocked</code> — Bot blocklist ကြည့်ရန်
 <code>/connects</code> — Secretary connection စာရင်း
 <code>/merge နာမည်၁+နာမည်၂</code> — ကလောင်အမည်များ ချိတ်ရန်
 <code>/delete စာအုပ်နာမည်</code> — catalog စာအုပ်ဖျက်ရန်
 <code>/linkallow https://example.com</code> — group မှာ link domain ခွင့်ပြုရန်
 <code>/linkallows</code> — ခွင့်ပြုထားသော link domain စာရင်းကြည့်ရန်
 <code>/linkdel https://example.com</code> — ခွင့်ပြု link domain ဖျက်ရန်
+
+<b>📥 Channel မှ စာအုပ်အသစ်ထည့်ရန်</b>
+EPUB file သို့မဟုတ် သတ်မှတ်ထားတဲ့စာသား format ကို ချိတ်ထားတဲ့ channel မှာ တင်လိုက်ရုံနဲ့ catalog ထဲ အလိုအလျောက် ထည့်ပေးပါမယ်။ KFX ဖိုင်ကို မယူပါ။
 
 <b>🛡️ Group စီမံခန့်ခွဲမှု</b>
 Admin command များကို target member message ကို reply လုပ်ပြီး သုံးနိုင်ပါတယ်။
@@ -2346,7 +3117,10 @@ EPUB file caption/filename: <code>စာအုပ်နာမည် - စာရ�
 Channel text: <code>စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code>
 အမျိုးအစားနဲ့ရှာရန်: <code>/search ဘာသာပြန်</code>
 
-Group ထဲမှာတော့ catalog ထဲက စာရေးသူ/စာအုပ်နာမည်/အမျိုးအစား ကိုက်မှသာ bot က reply ပြန်ပါတယ်။`, { reply_markup: { inline_keyboard: [
+<b>🔐 Personal Secretary Mode</b>
+Telegram Business account နဲ့ ချိတ်ထားတဲ့ customer chat များကို auto reply ပြန်ပေးနိုင်ပါတယ်။ စာအုပ်မေးရင် catalog ကို အရင်ရှာပြီး FAQ/AI ကို နောက်မှ သုံးပါမယ်။
+
+Group ထဲမှာ ရိုးရိုးစကားဝိုင်းကို bot က မဖြေပါ။ စာရေးသူ၊ စာအုပ်နာမည်၊ category ကိုက်တာ သို့မဟုတ် bot ကို mention လုပ်ထားတာမှသာ reply ပြန်ပါတယ်။`, { reply_markup: { inline_keyboard: [
       [{ text: "🔎 စာအုပ်ရှာမယ်", callback_data: "help_search" }, { text: "✍️ စာရေးသူများ", callback_data: "help_authors" }],
       [{ text: "📚 စာအုပ်များ", callback_data: "help_books" }, { text: "📊 အခြေအနေ", callback_data: "help_stats" }],
     ] } });
@@ -2428,14 +3202,69 @@ Group ထဲမှာတော့ catalog ထဲက စာရေးသူ/စာ
   if (["/usercount", "/users"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို owner admin က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
     const row = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN username <> '' THEN 1 ELSE 0 END) AS with_username, MAX(updated_at) AS last_active FROM known_users").first();
-    return reply(`<b>👥 Bot အသုံးပြုသူစာရင်း</b>\n\nစုစုပေါင်း message ပို့ဖူးသူ: <b>${Number(row?.total || 0)}</b> ယောက်\nUsername ရှိသူ: <b>${Number(row?.with_username || 0)}</b> ယောက်\nနောက်ဆုံး activity: <code>${escapeHtml(row?.last_active || "မရှိသေးပါ")}</code>\n\n<i>ဒီအရေအတွက်က bot ကို message ပို့ဖူးသူတွေကိုပဲ တွက်ထားတာပါ။ Group member အားလုံးကို မတွက်ထားပါ။</i>`);
+    const latest = await env.DB.prepare("SELECT user_id,username,first_name,updated_at FROM known_users ORDER BY updated_at DESC LIMIT 10").all();
+    const blocks = [
+      { type: "heading", size: 2, text: "👥 Bot အသုံးပြုသူစာရင်း" },
+      { type: "paragraph", text: `စုစုပေါင်း message ပို့ဖူးသူ — ${Number(row?.total || 0)} ယောက်\nUsername ရှိသူ — ${Number(row?.with_username || 0)} ယောက်\nနောက်ဆုံး activity — ${String(row?.last_active || "မရှိသေးပါ")}` },
+      { type: "paragraph", text: "နောက်ဆုံး activity ရှိသူများ" },
+    ];
+    for (const [index, user] of (latest.results || []).entries()) {
+      const display = user.username ? `@${user.username}` : (user.first_name || "အမည်မသိ");
+      blocks.push({ type: "paragraph", text: `${index + 1}. ${display}\nID: ${user.user_id}\n${user.updated_at || ""}` });
+    }
+    blocks.push({ type: "paragraph", text: "ဒီစာရင်းက bot ကို message ပို့ဖူးသူတွေကိုပဲ တွက်ထားတာဖြစ်ပြီး group member အားလုံးကို မတွက်ထားပါ။" });
+    if (richSearchEnabled(env, "private")) {
+      try { return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup); } catch (error) { console.error("Rich users page failed", error?.message || "unknown error"); }
+    }
+    return reply(`<b>👥 Bot အသုံးပြုသူစာရင်း</b>\n\nစုစုပေါင်း message ပို့ဖူးသူ: <b>${Number(row?.total || 0)}</b> ယောက်\nUsername ရှိသူ: <b>${Number(row?.with_username || 0)}</b> ယောက်\nနောက်ဆုံး activity: <code>${escapeHtml(row?.last_active || "မရှိသေးပါ")}</code>`);
+  }
+  if (["/unlimit", "/limit"].includes(command)) {
+    const ownerOnly = adminId(env) && String(message.from?.id || "") === String(adminId(env));
+    if (!ownerOnly || !["private", "group", "supergroup"].includes(message.chat.type)) return reply("ဒီ command ကို Bot owner က private DM သို့မဟုတ် group ထဲမှာပဲ သုံးနိုင်ပါတယ်။");
+    let target = await resolveUserId(env, args[0]);
+    const repliedUser = message.reply_to_message?.from;
+    if (!target && repliedUser?.id) target = String(repliedUser.id);
+    if (!target) return reply(`သုံးပုံ: <code>${command} Telegram_ID</code> သို့မဟုတ် <code>${command} @username</code>\nဥပမာ: <code>/unlimit @username</code>\n\nUsername ကို bot က မသိသေးရင် အဲဒီ user ရဲ့ message ကို reply လုပ်ပြီး ဒီ command ကို ထပ်သုံးပါ။`);
+    if (target === adminId(env)) return reply("Bot owner ကို quota လွတ်စာရင်းထဲ ထည့်စရာမလိုပါ။ အကန့်အသတ်မရှိပြီးသားပါ။");
+    const known = await env.DB.prepare("SELECT username FROM known_users WHERE user_id=?").bind(target).first();
+    if (command === "/unlimit") {
+      await env.DB.prepare("INSERT OR REPLACE INTO ai_unlimited_users(user_id,username,added_by,added_at) VALUES(?,?,?,?)")
+        .bind(target, String(known?.username || String(args[0] || "").replace(/^@/, "")), String(message.from.id), Math.floor(Date.now() / 1000)).run();
+      return reply(`✅ User <code>${escapeHtml(target)}</code> ကို AI daily quota အကန့်အသတ်မရှိအဖြစ် သတ်မှတ်ပြီးပါပြီ။\nGroup၊ Bot DM၊ Channel DM အားလုံးမှာ အကျုံးဝင်ပါတယ်။`);
+    }
+    await env.DB.prepare("DELETE FROM ai_unlimited_users WHERE user_id=?").bind(target).run();
+    return reply(`✅ User <code>${escapeHtml(target)}</code> ကို AI unlimited စာရင်းမှ ဖယ်ပြီးပါပြီ။ ပုံမှန် ၁၅ messages/day limit ပြန်သက်ရောက်ပါမယ်။`);
+  }
+  if (["/block", "/unblock", "/blocked"].includes(command)) {
+    if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို bot owner က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
+    if (command === "/blocked") {
+      const rows = await env.DB.prepare("SELECT user_id,username,reason,blocked_at FROM blocked_bot_users ORDER BY blocked_at DESC LIMIT 100").all();
+      if (!(rows.results || []).length) return reply("Bot အသုံးပြုခွင့်ပိတ်ထားတဲ့ user မရှိသေးပါ။");
+      return reply(`<b>🚫 Bot အသုံးပြုခွင့်ပိတ်ထားသူများ</b>\n\n${rows.results.map((row, index) => `${index + 1}. <code>${escapeHtml(row.user_id)}</code>${row.username ? ` @${escapeHtml(row.username)}` : ""}${row.reason ? ` — ${escapeHtml(row.reason)}` : ""}`).join("\n")}`);
+    }
+    const target = await resolveUserId(env, args[0]);
+    if (!target) return reply(`သုံးပုံ: <code>${command} Telegram_ID</code> သို့မဟုတ် <code>${command} @username</code>\nဥပမာ: <code>/block 123456789</code>`);
+    if (target === adminId(env)) return reply("Bot owner ကို block လုပ်လို့မရပါ။");
+    if (command === "/block") {
+      const known = await env.DB.prepare("SELECT username FROM known_users WHERE user_id=?").bind(target).first();
+      await env.DB.prepare("INSERT OR REPLACE INTO blocked_bot_users(user_id,username,reason,blocked_by,blocked_at) VALUES(?,?,?,?,?)")
+        .bind(target, String(known?.username || String(args[0] || "").replace(/^@/, "")), query.replace(/^\S+\s*/u, "").trim(), String(message.from.id), Math.floor(Date.now() / 1000)).run();
+      return reply(`✅ User <code>${escapeHtml(target)}</code> ကို Bot အသုံးပြုခွင့်ပိတ်ပြီးပါပြီ။\nအဲဒီ user ရဲ့ private DM နဲ့ channel DM ကို bot က မဖြေတော့ပါ။`);
+    }
+    await env.DB.prepare("DELETE FROM blocked_bot_users WHERE user_id=?").bind(target).run();
+    return reply(`✅ User <code>${escapeHtml(target)}</code> ကို Bot blocklist ထဲက ပြန်ဖယ်ပြီးပါပြီ။`);
   }
   if (["/ban", "/unban", "/kick", "/remove", "/mute", "/unmute"].includes(command)) {
     if (await moderateMember(env, message, command.slice(1), args)) return null;
   }
+  if (command === "/popular") {
+    return reply(await popularSearchReport(env, message));
+  }
   if (command === "/search" || command === "/find") {
     if (!allowCatalogSearch(message)) return null;
-    return query ? sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: message.chat?.type }) : reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
+    if (!query) return reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
+    recordPopularSearch(env, message, query).catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
+    return sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: searchChatType(message) });
   }
   if (command === "/connects") {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို admin က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
@@ -2443,11 +3272,22 @@ Group ထဲမှာတော့ catalog ထဲက စာရေးသူ/စာ
     if (!groups.length) return reply("Bot သုံးနေတဲ့ group မတွေ့သေးပါ။ Bot က group ထဲမှာ message/update တစ်ခုခု ရရှိပြီးမှ စာရင်းထဲဝင်ပါမယ်။");
     const lines = [`<b>🔗 Bot ချိတ်ထားတဲ့ Group များ (${groups.length})</b>`];
     const buttons = [];
+    const blocks = [
+      { type: "heading", size: 2, text: `🔗 Bot ချိတ်ထားတဲ့ Group များ (${groups.length})` },
+      { type: "paragraph", text: "Bot ရှိနေပြီး လက်ရှိအသုံးပြုနိုင်တဲ့ group များ" },
+    ];
     groups.forEach((group, index) => {
       const role = group.status === "administrator" || group.status === "creator" ? "Admin" : "Member";
       lines.push(`${index + 1}. <b>${escapeHtml(group.title)}</b> — ${role}${group.link ? "" : " — link မရနိုင်ပါ"}`);
+      blocks.push({ type: "paragraph", text: `${index + 1}. ${group.title}\nအခြေအနေ — ${role}${group.link ? "\nLink ရှိပါသည်" : "\nLink မရနိုင်ပါ"}` });
       if (group.link) buttons.push([{ text: `🔗 ${String(group.title).slice(0, 55)}`, url: group.link }]);
     });
+    if (richSearchEnabled(env, "private")) {
+      try {
+        if (buttons.length) blocks.push({ type: "buttons", align: "left", buttons: buttons.flat().slice(0, 20) });
+        return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+      } catch (error) { console.error("Rich connects page failed", error?.message || "unknown error"); }
+    }
     return reply(lines.join("\n"), buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {});
   }
   if (command === "/author") return handleCommand(env, { ...message, text: "/authors" });
@@ -2477,13 +3317,13 @@ Group ထဲမှာတော့ catalog ထဲက စာရေးသူ/စာ
     return reply(`Removed user: <code>${escapeHtml(target)}</code>`);
   }
   if (command === "/authors") {
-    return catalogPage(env, chatId, "authors", 0, cleanup);
+    return catalogPage(env, chatId, "authors", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
   }
   if (command === "/books") {
-    return catalogPage(env, chatId, "books", 0, cleanup);
+    return catalogPage(env, chatId, "books", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
   }
   if (command === "/category" || command === "/categories") {
-    return categoryPage(env, chatId, cleanup);
+    return categoryPage(env, chatId, cleanup, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
   }
   if (command === "/stats") {
     const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,raw_text FROM books").all();
@@ -2495,20 +3335,107 @@ Group ထဲမှာတော့ catalog ထဲက စာရေးသူ/စာ
   return null;
 }
 
+function channelDirectMessageHasMedia(message) {
+  return Boolean(
+    message?.photo || message?.video || message?.document || message?.animation || message?.audio ||
+    message?.voice || message?.video_note || message?.sticker || message?.contact || message?.location ||
+    message?.venue || message?.poll || message?.dice
+  );
+}
+
+function channelDirectMessageLinks(message) {
+  const text = `${String(message?.text || "")} ${String(message?.caption || "")}`;
+  const links = [...text.matchAll(/https?:\/\/[^\s<>]+/giu)].map((match) => match[0].replace(/[),.!?]+$/gu, ""));
+  for (const entity of [...(message?.entities || []), ...(message?.caption_entities || [])]) {
+    if (entity?.type === "text_link" && entity.url) links.push(String(entity.url));
+  }
+  return [...new Set(links)];
+}
+
+async function channelDirectMessageAllowedLink(env, url) {
+  try {
+    const parsed = new URL(String(url).trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "saroatsin.com" || host.endsWith(".saroatsin.com")) return true;
+    if (host === "wow-reviews.pages.dev") return true;
+    if (host === "whispermmepub.github.io") return true;
+    if (host === "t.me" && parsed.pathname.toLowerCase().startsWith("/thebookr")) return true;
+    const allowedDomains = await loadAllowedLinkDomains(env);
+    return [...allowedDomains].some((domain) => host === domain || host.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
+
+async function protectChannelDirectMessage(env, message) {
+  if (!message?.chat?.is_direct_messages || !message?.message_id) return false;
+  const forwarded = Boolean(message.forward_origin || message.forward_from || message.forward_from_chat || message.is_automatic_forward);
+  const hasMedia = channelDirectMessageHasMedia(message);
+  const links = channelDirectMessageLinks(message);
+  const disallowedLink = links.length > 0 && (await Promise.all(links.map((link) => channelDirectMessageAllowedLink(env, link)))).some((allowed) => !allowed);
+  if (!forwarded && !disallowedLink) return false;
+  if (hasMedia && !forwarded && !disallowedLink) return false;
+  try {
+    await telegram(env, "deleteMessage", { chat_id: message.chat.id, message_id: message.message_id });
+    console.log("Channel DM blocked", JSON.stringify({ chatId: message.chat.id, messageId: message.message_id, forwarded, hasMedia, disallowedLink }));
+  } catch (error) {
+    console.log("Channel DM block delete failed", error?.message || "unknown error");
+  }
+  return true;
+}
+
+const KNOWN_BOT_COMMANDS = new Set([
+  "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
+  "/refreshwebhook", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/linkallows", "/linkdel",
+  "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
+  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
+]);
+
+function isKnownBotCommand(text) {
+  const token = String(text || "").trim().split(/\s+/u)[0].split("@")[0].toLowerCase();
+  return KNOWN_BOT_COMMANDS.has(token);
+}
+
 async function handleMessage(env, message) {
+  try {
+    await refreshRuntimeSettings(env);
+  } catch (error) {
+    console.error("Runtime settings refresh failed; using environment defaults", error?.message || "unknown error");
+  }
+  if (await protectChannelDirectMessage(env, message)) return;
+  const isBotPrivateChat = message?.chat?.type === "private" || message?.chat?.is_direct_messages;
+  if (isBotPrivateChat && await isBotUserBlocked(env, message.from)) return;
   const text = String(message.text || "").trim();
+  const caption = String(message.caption || "").trim();
+  const hasMedia = channelDirectMessageHasMedia(message);
+  const isGroup = !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message.chat?.type);
+  if (hasMedia) {
+    let mediaBotMentioned = false;
+    if (isGroup && caption && message.entities?.some((entity) => entity.type === "mention")) {
+      try {
+        const botUsername = (await getBotIdentity(env)).username;
+        mediaBotMentioned = Boolean(botUsername && caption.toLowerCase().includes(`@${String(botUsername).toLowerCase()}`));
+      } catch (error) { console.log("Media mention check failed", error?.message || "unknown error"); }
+    }
+    const mediaAsked = !isGroup || mediaBotMentioned;
+    if (mediaAsked) {
+      const mediaReply = "ပုံထဲက စာအုပ်ကို ရှာပေးနိုင်ဖို့ စာရေးသူနာမည် သို့မဟုတ် စာအုပ်နာမည်ကို မြန်မာလို စာသားအဖြစ် ရေးပို့ပြီး ရှာပေးပါရှင်။ English နာမည်ဖြစ်ရင်လည်း မြန်မာလို ပြန်ရေးပြီး ရှာပေးပါနော်။";
+      return sendMessage(env, message.chat.id, mediaReply, { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
+    }
+    return;
+  }
   if (!text) return;
+  const slashAiQuery = isGroup && text.startsWith("/") && !isKnownBotCommand(text);
   if (message?.chat?.is_direct_messages) {
     console.log("Channel direct message received", JSON.stringify({ chatId: message.chat.id, topicId: message.direct_messages_topic_id ?? message.direct_messages_topic?.topic_id ?? message.message_thread_id, text: text.slice(0, 120) }));
     telegram(env, "sendChatAction", { chat_id: message.chat.id, action: "typing", ...directMessageExtra(message) }).catch((error) => console.log("Channel DM typing skipped", error?.message || "unknown error"));
   }
   if (!message?.chat?.is_direct_messages) await Promise.all([rememberChat(env, message.chat), rememberUser(env, message.from)]);
-  if (text.startsWith("/")) return handleCommand(env, message);
-  const isGroup = !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message.chat?.type);
+  if (text.startsWith("/") && !slashAiQuery) return handleCommand(env, message);
   if (isGroup && await autoBanForeignScriptMessage(env, message)) return;
   const replyTarget = message.reply_to_message;
   let botMentioned = false;
-  let queryText = text;
+  let queryText = slashAiQuery ? text.slice(1).trim() : text;
   if (isGroup && message.entities?.some((entity) => entity.type === "mention")) {
     try {
       const botUsername = (await getBotIdentity(env)).username;
@@ -2518,27 +3445,56 @@ async function handleMessage(env, message) {
       console.log("Bot mention check failed", error?.message || "unknown error");
     }
   }
-  if (isGroup && replyTarget?.from && !replyTarget.from.is_bot && !botMentioned) return;
+  // Group AI/FAQ must be explicitly addressed to the bot. Ignore member and
+  // anonymous-admin conversations, including replies to the bot's messages.
+  if (isGroup && !botMentioned) return;
   const cleanup = { ...(isGroupMessage(message) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}), ...directMessageExtra(message) };
+  const faqAnswer = await findSecretaryFaq(env, text);
+  const groupAiTrigger = Boolean(!isGroup || botMentioned);
+  const faqAllowed = Boolean(faqAnswer && (!isGroup || botMentioned));
+  if (isGroup && (groupAiTrigger || faqAllowed)) await sendTyping(env, message);
+  if (faqAllowed) return sendFaqResponse(env, message, faqAnswer, cleanup);
   if (isGroup) {
-    // In groups, reply only when the whole message matches a catalog author/title.
-    // Ordinary conversation such as “စာအုပ်ရှိလား” must stay silent.
-    const groupNatural = extractNaturalSearchQuery(queryText);
-    const groupQuery = groupNatural?.query || queryText;
-    if (!groupQuery || !allowCatalogSearch(message)) return null;
-    const exactRows = await searchExactBook(env, groupQuery);
-    if (!exactRows.length) return null;
-    return sendSearch(env, message.chat.id, groupQuery, cleanup, true, { user: message.from, chatType: message.chat?.type }, exactRows, groupNatural?.requestedFormat || "");
+    if (!groupAiTrigger || !queryText) return null;
+    if (!runtimeSetting(env, "group_ai", env.GROUP_AI_ENABLED === "true")) return null;
+    if (!await reserveAiDailyQuota(env, message.from?.id)) {
+      return sendMessage(env, message.chat.id, `${userMention(message.from)} တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ် ပြည့်သွားပါပြီရှင်။ မနက်ဖြန်မှ ပြန်မေးပေးပါနော်။`, cleanup);
+    }
+    return queueAiReply(async () => {
+      const aiAnswer = await groupMentionGeminiReply(env, queryText);
+      const prefix = userMention(message.from);
+      if (aiAnswer) return sendMessage(env, message.chat.id, `${prefix} ${escapeHtml(plainAiText(aiAnswer))}`, cleanup);
+      return sendMessage(env, message.chat.id, `${prefix} အခု Free Gemini AI ကို ခဏအသုံးမပြုနိုင်သေးပါရှင်။ ခဏကြာပြီး ထပ်မေးပေးပါနော်။`, cleanup);
+    });
   }
+  await sendTyping(env, message);
   const natural = extractNaturalSearchQuery(queryText);
   if (natural) {
     if (!allowCatalogSearch(message)) return null;
+    recordPopularSearch(env, message, natural.query).catch((error) => console.error("Popular natural search record failed", error?.message || "unknown error"));
     const naturalRows = await searchBooks(env, natural.query);
-    if (naturalRows.length) return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: message.chat?.type }, naturalRows, natural.requestedFormat);
-    return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: message.chat?.type }, naturalRows, natural.requestedFormat);
+    if (naturalRows.length) return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: searchChatType(message) }, naturalRows, natural.requestedFormat);
+    return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: searchChatType(message) }, naturalRows, natural.requestedFormat);
   }
   if (!allowCatalogSearch(message)) return null;
-  return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: message.chat?.type });
+  const directAiEnabled = message?.chat?.is_direct_messages
+    ? runtimeSetting(env, "channel_ai", env.CHANNEL_DM_AI_ENABLED === "true")
+    : message?.chat?.type === "private" && runtimeSetting(env, "dm_ai", env.DM_AI_ENABLED === "true");
+  const looksLikeGeneralQuestion = /[?？]|ဘာလဲ|ဘာတွေလဲ|အကြောင်း|ဘယ်လို|ရှင်းပြ|ပြောပြ|သိချင်|ရမလဲ|မင်္ဂလာ|hello|ဟယ်လို|help/iu.test(queryText);
+  if (!looksLikeGeneralQuestion) recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
+  const directRows = await searchBooks(env, queryText);
+  if (directRows.length) return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
+  if (directAiEnabled && looksLikeGeneralQuestion) {
+    if (!await reserveAiDailyQuota(env, message.from?.id)) {
+      return sendMessage(env, message.chat.id, "ဒီနေ့ AI မေးခွန်း ၁၅ ကြိမ် ပြည့်သွားပါပြီရှင်။ မနက်ဖြန်မှ ပြန်မေးပေးပါနော်။", cleanup);
+    }
+    return queueAiReply(async () => {
+      const aiAnswer = await groupMentionGeminiReply(env, queryText);
+      if (aiAnswer) return sendMessage(env, message.chat.id, escapeHtml(plainAiText(aiAnswer)), cleanup);
+      return sendMessage(env, message.chat.id, "အခု Free Gemini AI ကို ခဏအသုံးမပြုနိုင်သေးပါရှင်။ ခဏကြာပြီး ထပ်မေးပေးပါနော်။", cleanup);
+    });
+  }
+  return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
 }
 
 async function handleCallback(env, query) {
@@ -2547,6 +3503,18 @@ async function handleCallback(env, query) {
   const message = query.message;
   if (!message) return;
   rememberChat(env, message.chat).catch(() => {});
+  const settingMatch = String(action || "").match(/^setting:toggle:([a-z_]+)$/);
+  if (settingMatch) {
+    if (message.chat.type !== "private" || !(await isAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    const definition = BOT_SETTING_DEFS.find(([key]) => key === settingMatch[1]);
+    if (!definition) return settingsMenu(env, message, true);
+    await refreshRuntimeSettings(env);
+    const current = runtimeSetting(env, definition[0], settingDefault(env, definition[2]));
+    await setRuntimeSetting(env, definition[0], !current, query.from.id);
+    return settingsMenu(env, message, true);
+  }
   if (action === "help_search") return sendMessage(env, message.chat.id, "သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
   if (action === "help_authors") return handleCommand(env, { chat: message.chat, text: "/authors" });
   if (action === "help_books") return handleCommand(env, { chat: message.chat, text: "/books" });
@@ -2566,7 +3534,7 @@ async function handleCallback(env, query) {
     const row = parsed.suggestions?.[Number(indexText)];
     if (!row) return editMessage(env, message.chat.id, message.message_id, "ဒီစာအုပ်ရွေးချယ်မှုကို မတွေ့တော့ပါဘူးရှင်။ ပြန်ရှာပေးပါနော်။");
     await editMessage(env, message.chat.id, message.message_id, `✅ <b>${escapeHtml(row.title || "စာအုပ်")}</b> ကို ရွေးထားပါတယ်ရှင်။`);
-    return sendSearch(env, message.chat.id, parsed.query, directMessageExtra(message), false, { user: query.from, chatType: message.chat?.type }, [row]);
+    return sendSearch(env, message.chat.id, parsed.query, directMessageExtra(message), false, { user: query.from, chatType: searchChatType(message) }, [row]);
   }
   const deleteMatch = String(action || "").match(/^delete:(yes|no|pick):([a-z0-9]+)$/);
   if (deleteMatch) {
@@ -2614,15 +3582,27 @@ async function handleCallback(env, query) {
       exact = stored.startsWith("__exact__");
       query = stored.replace(/^__(?:exact|fuzzy)__/, "");
     }
-    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), {}, exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest);
+    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
   }
   const catalogMatch = String(action || "").match(/^catalog:(authors|books):(\d+)$/);
-  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id);
+  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
 }
 
 export default {
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(Promise.all([ensureWebhook(env), cleanupDue(env), sendMorningGreetings(env), pruneWebhookUpdates(env), syncPendingGitHub(env)]));
+    const morningRun = controller.cron === "30 0 * * *";
+    const usageRun = controller.cron === "30 5 * * *";
+    ctx.waitUntil((async () => {
+      await refreshRuntimeSettings(env, true);
+      await Promise.all([
+        ensureWebhook(env),
+        cleanupDue(env),
+        morningRun ? sendMorningGreetings(env) : null,
+        pruneWebhookUpdates(env),
+        syncPendingGitHub(env),
+        usageRun ? checkWorkerUsageAlert(env) : null,
+      ]);
+    })());
   },
 
   async fetch(request, env, ctx) {
@@ -2639,7 +3619,13 @@ export default {
       } else if (update.business_connection) {
         ctx.waitUntil(handleBusinessConnection(env, update.business_connection).catch((error) => console.error("Business connection handler failed", error?.message || "unknown error")));
       } else if (update.business_message || update.edited_business_message) {
-        if (update.business_message) ctx.waitUntil(secretaryAutoReply(env, update.business_message).catch((error) => console.error("Secretary message handler failed", error?.message || "unknown error")));
+        if (update.business_message) {
+          const businessMessage = update.business_message;
+          const handler = channelDirectMessageHasMedia(businessMessage)
+            ? handleMessage(env, businessMessage)
+            : secretaryAutoReply(env, businessMessage);
+          ctx.waitUntil(handler.catch((error) => console.error("Business message handler failed", error?.message || "unknown error")));
+        }
       } else if (update.channel_post) {
         ctx.waitUntil(rememberChat(env, update.channel_post.chat));
         ctx.waitUntil(importChannelPost(env, update.channel_post).catch((error) => console.error("Channel import failed", error?.message || "unknown error")));
@@ -2653,17 +3639,19 @@ export default {
         ctx.waitUntil(auditAction(env, update.edited_message, "message_edited", null, `message_id=${update.edited_message.message_id}`).catch((error) => console.error("Edit audit failed", error?.message || "unknown error")));
       } else if (update.message) {
         const message = update.message;
-        await rememberChat(env, message.chat);
-        await enforceForwardPolicy(env, message).then(async (blocked) => {
-          if (blocked) return null;
-          if (message.text) {
-            if (isGroupMessage(message) && autoDeleteEnabled(env) && message.text.trim().startsWith("/")) {
-              await queueDelete(env, message.chat.id, message.message_id, commandDeleteSeconds(env));
+        ctx.waitUntil((async () => {
+          await rememberChat(env, message.chat);
+          await enforceForwardPolicy(env, message).then(async (blocked) => {
+            if (blocked) return null;
+            if (message.text || message.caption || channelDirectMessageHasMedia(message)) {
+              if (isGroupMessage(message) && autoDeleteEnabled(env) && message.text.trim().startsWith("/")) {
+                await queueDelete(env, message.chat.id, message.message_id, commandDeleteSeconds(env));
+              }
+              return handleMessage(env, message);
             }
-            return handleMessage(env, message);
-          }
-          return serviceEvent(env, message);
-        }).catch((error) => console.error("Message handling failed", error?.message || "unknown error"));
+            return serviceEvent(env, message);
+          });
+        })().catch((error) => console.error("Message handling failed", error?.message || "unknown error")));
       }
       return new Response("OK");
     } catch (error) {

@@ -1,15 +1,14 @@
 {
-  "name": "gemini-telegram-webhook",
-  "private": true,
-  "type": "module",
+  "name": "cloudflare-worker",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "migrate": "wrangler d1 migrations apply gemini-telegram-catalog --remote"
+    "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "devDependencies": {
-    "wrangler": "^4.0.0"
-  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
   "dependencies": {
     "rabbit-node": "^1.0.4"
   }
