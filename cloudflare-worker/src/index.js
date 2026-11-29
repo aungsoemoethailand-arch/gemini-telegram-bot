@@ -174,6 +174,19 @@ function searchChatType(message) {
   return message?.chat?.is_direct_messages ? "channel_dm" : (message?.chat?.type || "private");
 }
 
+function popularPeriodKeys(timestamp = Date.now()) {
+  const myanmarDate = new Date(timestamp + (6.5 * 60 * 60 * 1000));
+  const year = myanmarDate.getUTCFullYear();
+  const month = myanmarDate.getUTCMonth();
+  const day = myanmarDate.getUTCDate();
+  const daysFromMonday = (myanmarDate.getUTCDay() + 6) % 7;
+  const weekStart = new Date(Date.UTC(year, month, day - daysFromMonday));
+  return {
+    week: weekStart.toISOString().slice(0, 10),
+    month: `${year}-${String(month + 1).padStart(2, "0")}`,
+  };
+}
+
 async function recordPopularSearch(env, message, query) {
   const scope = popularSearchScope(message);
   const queryText = String(query || "").trim().replace(/\s+/gu, " ");
@@ -181,6 +194,7 @@ async function recordPopularSearch(env, message, query) {
   const userId = String(message?.from?.id || "");
   if (!scope || !searchKey || !userId || queryText.length > 200) return;
   const now = Math.floor(Date.now() / 1000);
+  const periods = popularPeriodKeys(now * 1000);
   await env.DB.batch([
     env.DB.prepare(
       "INSERT INTO popular_searches(scope,search_key,query_text,total_searches,last_searched_at) VALUES(?,?,?,1,?) ON CONFLICT(scope,search_key) DO UPDATE SET total_searches=total_searches+1,query_text=excluded.query_text,last_searched_at=excluded.last_searched_at"
@@ -188,15 +202,37 @@ async function recordPopularSearch(env, message, query) {
     env.DB.prepare(
       "INSERT INTO popular_search_users(scope,search_key,user_id,search_count,last_searched_at) VALUES(?,?,?,1,?) ON CONFLICT(scope,search_key,user_id) DO UPDATE SET search_count=search_count+1,last_searched_at=excluded.last_searched_at"
     ).bind(scope, searchKey, userId, now),
+    env.DB.prepare(
+      "INSERT INTO popular_search_periods(scope,period_type,period_key,search_key,query_text,total_searches,last_searched_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(scope,period_type,period_key,search_key) DO UPDATE SET total_searches=total_searches+1,query_text=excluded.query_text,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, "week", periods.week, searchKey, queryText, now),
+    env.DB.prepare(
+      "INSERT INTO popular_search_period_users(scope,period_type,period_key,search_key,user_id,search_count,last_searched_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(scope,period_type,period_key,search_key,user_id) DO UPDATE SET search_count=search_count+1,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, "week", periods.week, searchKey, userId, now),
+    env.DB.prepare(
+      "INSERT INTO popular_search_periods(scope,period_type,period_key,search_key,query_text,total_searches,last_searched_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(scope,period_type,period_key,search_key) DO UPDATE SET total_searches=total_searches+1,query_text=excluded.query_text,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, "month", periods.month, searchKey, queryText, now),
+    env.DB.prepare(
+      "INSERT INTO popular_search_period_users(scope,period_type,period_key,search_key,user_id,search_count,last_searched_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(scope,period_type,period_key,search_key,user_id) DO UPDATE SET search_count=search_count+1,last_searched_at=excluded.last_searched_at"
+    ).bind(scope, "month", periods.month, searchKey, userId, now),
   ]);
 }
 
-async function popularSearchReport(env, message) {
+async function popularSearchReport(env, message, requestedPeriod = "all") {
   const scope = "channel_dm";
-  const rows = await env.DB.prepare(
-    "SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches HAVING COUNT(DISTINCT u.user_id) >= 2 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
-  ).bind(scope).all();
-  const title = "Channel Direct Message";
+  const period = ["week", "month"].includes(requestedPeriod) ? requestedPeriod : "all";
+  let rows;
+  let title = "Channel Direct Message — စုစုပေါင်း";
+  if (period === "all") {
+    rows = await env.DB.prepare(
+      "SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches HAVING COUNT(DISTINCT u.user_id) >= 2 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
+    ).bind(scope).all();
+  } else {
+    const periodKey = popularPeriodKeys()[period];
+    title = `Channel Direct Message — ${period === "week" ? `ဒီတစ်ပတ် (${periodKey})` : `ဒီလ (${periodKey})`}`;
+    rows = await env.DB.prepare(
+      "SELECT p.query_text,p.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_search_periods p LEFT JOIN popular_search_period_users u ON u.scope=p.scope AND u.period_type=p.period_type AND u.period_key=p.period_key AND u.search_key=p.search_key WHERE p.scope=? AND p.period_type=? AND p.period_key=? GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches HAVING COUNT(DISTINCT u.user_id) >= 2 ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 10"
+    ).bind(scope, period, periodKey).all();
+  }
   if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၂ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
   const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b>\n   👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
   return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
@@ -3258,7 +3294,8 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     if (await moderateMember(env, message, command.slice(1), args)) return null;
   }
   if (command === "/popular") {
-    return reply(await popularSearchReport(env, message));
+    const period = ["week", "month", "all"].includes(String(args[0] || "").toLowerCase()) ? String(args[0]).toLowerCase() : "all";
+    return reply(await popularSearchReport(env, message, period));
   }
   if (command === "/search" || command === "/find") {
     if (!allowCatalogSearch(message)) return null;
