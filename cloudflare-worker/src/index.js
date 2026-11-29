@@ -3315,6 +3315,9 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
   }
   if (command === "/search" || command === "/find") {
     if (!allowCatalogSearch(message)) return null;
+    if (isGroupMessage(message)) {
+      return reply("စာအုပ် ရှာဖွေမှုများကို Channel Direct Message - http://t.me/TheBookR?direct နှင့် Bot DM - @wowgeminiai_bot မှာ တိုက်ရိုက် ရှာသုံးနိုင်ပါတယ်။");
+    }
     if (!query) return reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
     recordPopularSearch(env, message, query).catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
     return sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: searchChatType(message) });
