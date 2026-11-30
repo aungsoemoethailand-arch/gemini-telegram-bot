@@ -125,13 +125,14 @@ async function reserveAiDailyQuota(env, userId) {
 }
 
 async function reserveChannelSearchQuota(env, message) {
-  if (!message?.chat?.is_direct_messages) return true;
+  const isSearchDm = message?.chat?.is_direct_messages || message?.chat?.type === "private";
+  if (!isSearchDm || !runtimeSetting(env, "search_quota", true)) return true;
   const userId = String(message?.from?.id || "");
   if (!userId) return false;
   if (adminId(env) && userId === adminId(env)) return true;
   const premium = await env.DB.prepare("SELECT user_id FROM channel_search_premium_users WHERE user_id=?").bind(userId).first();
   if (premium?.user_id) return true;
-  // Channel Direct Message search quota resets at Myanmar Standard Time midnight (UTC+06:30).
+  // Bot DM and Channel Direct Message search quota reset at Myanmar Standard Time midnight (UTC+06:30).
   const day = new Date(Date.now() + (6.5 * 60 * 60 * 1000)).toISOString().slice(0, 10);
   const now = Math.floor(Date.now() / 1000);
   const result = await env.DB.prepare(`
@@ -147,7 +148,7 @@ async function reserveChannelSearchQuota(env, message) {
 
 function channelSearchQuotaMessage(message) {
   const mention = userMention(message?.from);
-  return `${mention ? `${mention} ` : ""}ဒီနေ့ Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု ၁၀ ကြိမ် ပြည့်သွားပါပြီရှင်။ တစ်ရက်စာ ရှာနိုင်ခွင့်ကုန်သွားပါပြီ။ နောက်နေ့မှ ပြန်ရှာပေးပါနော်။`;
+  return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ၁၀ ကြိမ် ပြည့်သွားပါပြီရှင်။ တစ်ရက်စာ ရှာနိုင်ခွင့်ကုန်သွားပါပြီ။ နောက်နေ့မှ ပြန်ရှာပေးပါနော်။`;
 }
 
 function queueAiReply(task) {
@@ -3083,6 +3084,16 @@ async function handleCommand(env, message) {
       return reply("Webhook ကို အသစ်ပြင်ဆင်လို့ မရသေးပါ။ ခဏစောင့်ပြီး ပြန်စမ်းပါ။");
     }
   }
+  if (["/searchquota", "/searchlimit"].includes(command)) {
+    if (message.chat.type !== "private" || !(await isBotAdmin(env, message.from))) return reply("ဒီ command ကို Bot owner သို့မဟုတ် Bot admin က Bot DM မှာပဲ သုံးနိုင်ပါတယ်။");
+    const mode = String(args[0] || "").toLowerCase();
+    if (!["on", "off"].includes(mode)) return reply("သုံးပုံ: <code>/searchquota on</code> သို့မဟုတ် <code>/searchquota off</code>\n\nဖွင့်ထားလျှင် Bot DM နှင့် Channel Direct Message တွင် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် search limit ရှိပါမယ်။");
+    const enabled = mode === "on";
+    await setRuntimeSetting(env, "search_quota", enabled, message.from.id);
+    return reply(enabled
+      ? "✅ Bot DM နှင့် Channel Direct Message search quota ကို ဖွင့်ပြီးပါပြီ။ User တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် ရှာနိုင်ပါမယ်။"
+      : "✅ Bot DM နှင့် Channel Direct Message search quota ကို ပိတ်ပြီးပါပြီ။ Search ကို အကန့်အသတ်မရှိ သုံးနိုင်ပါမယ်။");
+  }
   if (command === "/aicheck") {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို owner admin က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
     const gemini = await probeAiProvider(env.AI_API_URL || "https://api.openai.com/v1/chat/completions", env.AI_API_KEY, env.AI_MODEL || "gemini-3.8-flash");
@@ -3124,7 +3135,8 @@ Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို
 Bot DM နဲ့ Channel Direct Message မှာ စာအုပ်ရှာမေးခွန်းမဟုတ်တဲ့ စာသားမေးခွန်းကို AI ဖြေပါမယ်။
 User တစ်ယောက်လျှင် တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ်။ Bot owner က အကန့်အသတ်မရှိပါ။
 Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်။ Bot DM search က အကန့်အသတ်မရှိပါ။
-<code>/premium @username</code> သို့မဟုတ် <code>/premium Telegram_ID</code> — Channel Direct Message search ကို unlimited ပေးရန်
+Channel Direct Message နှင့် Bot DM search ကို တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် ကန့်သတ်ရန် <code>/searchquota on</code>၊ ပိတ်ရန် <code>/searchquota off</code>
+<code>/premium @username</code> သို့မဟုတ် <code>/premium Telegram_ID</code> — DM နှစ်မျိုးလုံးတွင် search unlimited ပေးရန်
 <code>/delpremium @username</code> သို့မဟုတ် <code>/delpremium Telegram_ID</code> — search premium ပြန်ဖြုတ်ရန်
 Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <code>/unlimit Telegram_ID</code> ဖြင့် user တချို့ကို unlimited ပြုလုပ်နိုင်ပြီး <code>/limit</code> ဖြင့် ပုံမှန် limit ပြန်ထားနိုင်ပါတယ်။
 ပုံ၊ video၊ file၊ voice၊ sticker များကို AI ဆီ မပို့ပါ။
@@ -3486,7 +3498,7 @@ async function protectChannelDirectMessage(env, message) {
 
 const KNOWN_BOT_COMMANDS = new Set([
   "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
-  "/refreshwebhook", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/linkallows", "/linkdel",
+  "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
   "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
 ]);
