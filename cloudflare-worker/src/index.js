@@ -124,6 +124,32 @@ async function reserveAiDailyQuota(env, userId) {
   return Number(result?.meta?.changes || 0) > 0;
 }
 
+async function reserveChannelSearchQuota(env, message) {
+  if (!message?.chat?.is_direct_messages) return true;
+  const userId = String(message?.from?.id || "");
+  if (!userId) return false;
+  if (adminId(env) && userId === adminId(env)) return true;
+  const premium = await env.DB.prepare("SELECT user_id FROM channel_search_premium_users WHERE user_id=?").bind(userId).first();
+  if (premium?.user_id) return true;
+  // Channel Direct Message search quota resets at Myanmar Standard Time midnight (UTC+06:30).
+  const day = new Date(Date.now() + (6.5 * 60 * 60 * 1000)).toISOString().slice(0, 10);
+  const now = Math.floor(Date.now() / 1000);
+  const result = await env.DB.prepare(`
+    INSERT INTO channel_search_daily_usage(user_id,usage_day,search_count,updated_at)
+    VALUES(?,?,1,?)
+    ON CONFLICT(user_id,usage_day) DO UPDATE SET
+      search_count=search_count+1,
+      updated_at=excluded.updated_at
+      WHERE search_count < 10
+  `).bind(userId, day, now).run();
+  return Number(result?.meta?.changes || 0) > 0;
+}
+
+function channelSearchQuotaMessage(message) {
+  const mention = userMention(message?.from);
+  return `${mention ? `${mention} ` : ""}ဒီနေ့ Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု ၁၀ ကြိမ် ပြည့်သွားပါပြီရှင်။ တစ်ရက်စာ ရှာနိုင်ခွင့်ကုန်သွားပါပြီ။ နောက်နေ့မှ ပြန်ရှာပေးပါနော်။`;
+}
+
 function queueAiReply(task) {
   const run = aiReplyQueue.then(async () => {
     const result = await task();
@@ -3097,6 +3123,9 @@ async function handleCommand(env, message) {
 Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို့မဟုတ် message အစမှာ <code>/</code> ခံပြီး မေးမှ AI ဖြေပါမယ်။ Bot ရဲ့အဖြေကို reply လုပ်ပြီး ဆက်မေးနိုင်ပါတယ်။ Member တစ်ယောက်နဲ့တစ်ယောက် reply လုပ်တာကို bot မဝင်ဖြေပါ။
 Bot DM နဲ့ Channel Direct Message မှာ စာအုပ်ရှာမေးခွန်းမဟုတ်တဲ့ စာသားမေးခွန်းကို AI ဖြေပါမယ်။
 User တစ်ယောက်လျှင် တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ်။ Bot owner က အကန့်အသတ်မရှိပါ။
+Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်။ Bot DM search က အကန့်အသတ်မရှိပါ။
+<code>/premium @username</code> သို့မဟုတ် <code>/premium Telegram_ID</code> — Channel Direct Message search ကို unlimited ပေးရန်
+<code>/delpremium @username</code> သို့မဟုတ် <code>/delpremium Telegram_ID</code> — search premium ပြန်ဖြုတ်ရန်
 Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <code>/unlimit Telegram_ID</code> ဖြင့် user တချို့ကို unlimited ပြုလုပ်နိုင်ပြီး <code>/limit</code> ဖြင့် ပုံမှန် limit ပြန်ထားနိုင်ပါတယ်။
 ပုံ၊ video၊ file၊ voice၊ sticker များကို AI ဆီ မပို့ပါ။
 
@@ -3270,6 +3299,20 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     }
     return reply(`<b>👥 Bot အသုံးပြုသူစာရင်း</b>\n\nစုစုပေါင်း message ပို့ဖူးသူ: <b>${Number(row?.total || 0)}</b> ယောက်\nUsername ရှိသူ: <b>${Number(row?.with_username || 0)}</b> ယောက်\nနောက်ဆုံး activity: <code>${escapeHtml(row?.last_active || "မရှိသေးပါ")}</code>`);
   }
+  if (["/premium", "/delpremium"].includes(command)) {
+    if (message.chat.type !== "private" || !(await isBotAdmin(env, message.from))) return reply("ဒီ command ကို Bot owner သို့မဟုတ် Bot admin က Bot DM မှာပဲ သုံးနိုင်ပါတယ်။");
+    const target = await resolveUserId(env, args[0]);
+    if (!target) return reply(`သုံးပုံ: <code>${command} Telegram_ID</code> သို့မဟုတ် <code>${command} @username</code>\nဥပမာ: <code>/premium @username</code>\n\nUsername ကို bot က မသိသေးရင် အဲဒီ user ရဲ့ message ကို reply လုပ်ပြီး command ကို ထပ်သုံးပါ။`);
+    if (target === adminId(env)) return reply("Bot owner က Channel Direct Message search ကို အကန့်အသတ်မရှိ သုံးနိုင်ပြီးသားပါ။");
+    const known = await env.DB.prepare("SELECT username FROM known_users WHERE user_id=?").bind(target).first();
+    if (command === "/premium") {
+      await env.DB.prepare("INSERT OR REPLACE INTO channel_search_premium_users(user_id,username,added_by,added_at) VALUES(?,?,?,?)")
+        .bind(target, String(known?.username || String(args[0] || "").replace(/^@/, "")), String(message.from.id), Math.floor(Date.now() / 1000)).run();
+      return reply(`✅ User <code>${escapeHtml(target)}</code> ကို Channel Direct Message စာအုပ်ရှာဖွေမှု <b>premium / unlimited</b> အဖြစ် သတ်မှတ်ပြီးပါပြီ။`);
+    }
+    await env.DB.prepare("DELETE FROM channel_search_premium_users WHERE user_id=?").bind(target).run();
+    return reply(`✅ User <code>${escapeHtml(target)}</code> ကို Channel Direct Message search premium စာရင်းမှ ဖယ်ပြီးပါပြီ။ ပုံမှန် ၁၀ ကြိမ်/day limit ပြန်သက်ရောက်ပါမယ်။`);
+  }
   if (["/unlimit", "/limit"].includes(command)) {
     const ownerOnly = adminId(env) && String(message.from?.id || "") === String(adminId(env));
     if (!ownerOnly || !["private", "group", "supergroup"].includes(message.chat.type)) return reply("ဒီ command ကို Bot owner က private DM သို့မဟုတ် group ထဲမှာပဲ သုံးနိုင်ပါတယ်။");
@@ -3314,11 +3357,12 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     return reply(await popularSearchReport(env, message, period));
   }
   if (command === "/search" || command === "/find") {
-    if (!allowCatalogSearch(message)) return null;
     if (isGroupMessage(message)) {
       return reply("စာအုပ် ရှာဖွေမှုများကို Channel Direct Message - http://t.me/TheBookR?direct နှင့် Bot DM - @wowgeminiai_bot မှာ တိုက်ရိုက် ရှာသုံးနိုင်ပါတယ်။");
     }
     if (!query) return reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
+    if (!allowCatalogSearch(message)) return null;
+    if (!await reserveChannelSearchQuota(env, message)) return reply(channelSearchQuotaMessage(message));
     recordPopularSearch(env, message, query).catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
     return sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: searchChatType(message) });
   }
@@ -3444,7 +3488,7 @@ const KNOWN_BOT_COMMANDS = new Set([
   "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
   "/refreshwebhook", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
-  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
+  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
 ]);
 
 function isKnownBotCommand(text) {
@@ -3527,6 +3571,7 @@ async function handleMessage(env, message) {
   const natural = extractNaturalSearchQuery(queryText);
   if (natural) {
     if (!allowCatalogSearch(message)) return null;
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message), cleanup);
     recordPopularSearch(env, message, natural.query).catch((error) => console.error("Popular natural search record failed", error?.message || "unknown error"));
     const naturalRows = await searchBooks(env, natural.query);
     if (naturalRows.length) return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: searchChatType(message) }, naturalRows, natural.requestedFormat);
@@ -3537,9 +3582,16 @@ async function handleMessage(env, message) {
     ? runtimeSetting(env, "channel_ai", env.CHANNEL_DM_AI_ENABLED === "true")
     : message?.chat?.type === "private" && runtimeSetting(env, "dm_ai", env.DM_AI_ENABLED === "true");
   const looksLikeGeneralQuestion = /[?？]|ဘာလဲ|ဘာတွေလဲ|အကြောင်း|ဘယ်လို|ရှင်းပြ|ပြောပြ|သိချင်|ရမလဲ|မင်္ဂလာ|hello|ဟယ်လို|help/iu.test(queryText);
-  if (!looksLikeGeneralQuestion) recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
   const directRows = await searchBooks(env, queryText);
-  if (directRows.length) return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
+  if (directRows.length) {
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message), cleanup);
+    if (!looksLikeGeneralQuestion) recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
+    return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
+  }
+  if (!looksLikeGeneralQuestion) {
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message), cleanup);
+    recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
+  }
   if (directAiEnabled && looksLikeGeneralQuestion) {
     if (!await reserveAiDailyQuota(env, message.from?.id)) {
       return sendMessage(env, message.chat.id, "ဒီနေ့ AI မေးခွန်း ၁၅ ကြိမ် ပြည့်သွားပါပြီရှင်။ မနက်ဖြန်မှ ပြန်မေးပေးပါနော်။", cleanup);
