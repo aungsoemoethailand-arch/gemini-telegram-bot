@@ -1067,8 +1067,11 @@ async function allowSecretaryReply(env, message) {
 async function findSecretaryFaq(env, text) {
   const normalizedText = normalize(text);
   if (!normalizedText) return null;
-  const result = await env.DB.prepare("SELECT trigger,answer FROM secretary_faq ORDER BY LENGTH(trigger) DESC LIMIT 200").all();
-  const rows = result.results || [];
+  const [faqResult, taughtResult] = await Promise.all([
+    env.DB.prepare("SELECT trigger,answer FROM secretary_faq ORDER BY LENGTH(trigger) DESC LIMIT 200").all(),
+    env.DB.prepare("SELECT trigger,answer FROM owner_taught_answers ORDER BY LENGTH(trigger) DESC LIMIT 200").all(),
+  ]);
+  const rows = [...(faqResult.results || []), ...(taughtResult.results || [])];
   const exact = rows.find((row) => {
     const trigger = normalize(row.trigger);
     return trigger.length >= 2 && (normalizedText.includes(trigger) || trigger.includes(normalizedText));
@@ -3241,7 +3244,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
   if (["/teach", "/teachlist", "/teachdel"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ teaching command တွေကို owner admin က private Bot DM မှာပဲ သုံးနိုင်ပါတယ်။");
     if (command === "/teachlist") {
-      const rows = await env.DB.prepare("SELECT id,trigger,answer FROM secretary_faq ORDER BY id DESC LIMIT 50").all();
+      const rows = await env.DB.prepare("SELECT id,trigger,answer FROM owner_taught_answers ORDER BY id DESC LIMIT 50").all();
       if (!(rows.results || []).length) return reply("သင်ပေးထားတဲ့ Q&amp;A မရှိသေးပါ။");
       const entries = rows.results.map((row) => `<code>${row.id}</code>. <b>${escapeHtml(row.trigger)}</b>\n${escapeHtml(row.answer)}`);
       const chunks = [];
@@ -3262,7 +3265,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     if (command === "/teachdel") {
       const id = Number(args[0]);
       if (!Number.isInteger(id)) return reply("သုံးပုံ: <code>/teachdel 1</code>");
-      const result = await env.DB.prepare("DELETE FROM secretary_faq WHERE id=?").bind(id).run();
+      const result = await env.DB.prepare("DELETE FROM owner_taught_answers WHERE id=?").bind(id).run();
       return reply(Number(result?.meta?.changes || 0) ? `✅ သင်ပေးထားသော Q&amp;A #${id} ကို ဖျက်ပြီးပါပြီ။` : `Q&amp;A #${id} မတွေ့ပါ။`);
     }
     const separator = text.indexOf("|");
@@ -3270,7 +3273,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     const trigger = text.slice(rawCommand.length, separator).trim().replace(/\s+/gu, " ");
     const answer = text.slice(separator + 1).trim();
     if (trigger.length < 2 || answer.length < 2 || trigger.length > 200 || answer.length > 3500) return reply("မေးခွန်းအပိုင်း ၂–၂၀၀ လုံး၊ အဖြေ ၂–၃၅၀၀ လုံးအတွင်း ထည့်ပေးပါ။");
-    await env.DB.prepare("INSERT INTO secretary_faq(trigger,answer,created_at) VALUES(?,?,?) ON CONFLICT(trigger) DO UPDATE SET answer=excluded.answer,created_at=excluded.created_at").bind(trigger, answer, Math.floor(Date.now() / 1000)).run();
+    await env.DB.prepare("INSERT INTO owner_taught_answers(trigger,answer,created_at) VALUES(?,?,?) ON CONFLICT(trigger) DO UPDATE SET answer=excluded.answer,created_at=excluded.created_at").bind(trigger, answer, Math.floor(Date.now() / 1000)).run();
     return reply(`✅ သင့်အဖြေပုံစံကို သင်ပေးပြီးပါပြီ။\nမေးခွန်း: <b>${escapeHtml(trigger)}</b>\nအခြားသူများ ဆင်တူမေးလျှင် ဒီအဖြေပုံစံကို ပြန်သုံးပါမယ်။`);
   }
   if (["/faqadd", "/faq", "/faqdel", "/faqlist"].includes(command)) {
