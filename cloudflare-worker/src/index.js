@@ -1068,8 +1068,41 @@ async function findSecretaryFaq(env, text) {
   const normalizedText = normalize(text);
   if (!normalizedText) return null;
   const result = await env.DB.prepare("SELECT trigger,answer FROM secretary_faq ORDER BY LENGTH(trigger) DESC LIMIT 200").all();
-  const match = (result.results || []).find((row) => normalizedText.includes(normalize(row.trigger)));
-  return match?.answer ? String(match.answer) : null;
+  const rows = result.results || [];
+  const exact = rows.find((row) => {
+    const trigger = normalize(row.trigger);
+    return trigger.length >= 2 && (normalizedText.includes(trigger) || trigger.includes(normalizedText));
+  });
+  if (exact?.answer) return String(exact.answer);
+
+  // Owner-approved teaching entries may use slightly different wording,
+  // spelling, or word order. Use a conservative character n-gram score so
+  // unrelated questions do not accidentally receive a saved private answer.
+  const ngrams = (value) => {
+    const text = String(value || "");
+    if (text.length < 2) return new Set(text ? [text] : []);
+    const set = new Set();
+    for (let index = 0; index < text.length - 1; index += 1) set.add(text.slice(index, index + 2));
+    return set;
+  };
+  const querySet = ngrams(normalizedText);
+  if (querySet.size < 2) return null;
+  const ranked = rows.map((row) => {
+    const trigger = normalize(row.trigger);
+    if (trigger.length < 4) return { row, score: 0 };
+    const triggerSet = ngrams(trigger);
+    let overlap = 0;
+    for (const gram of triggerSet) if (querySet.has(gram)) overlap += 1;
+    const dice = (2 * overlap) / (querySet.size + triggerSet.size);
+    const containment = normalizedText.includes(trigger) || trigger.includes(normalizedText) ? 1 : 0;
+    return { row, score: Math.max(dice, containment) };
+  }).sort((a, b) => b.score - a.score);
+  const best = ranked[0];
+  const second = ranked[1];
+  if (best?.row?.answer && best.score >= 0.72 && (!second || best.score - second.score >= 0.04)) {
+    return String(best.row.answer);
+  }
+  return null;
 }
 
 function faqMessageOptions(answer) {
@@ -3145,6 +3178,9 @@ Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <cod
 AI မလိုဘဲ သတ်မှတ်ထားတဲ့အဖြေကို ချက်ချင်းပြန်စေဖို့ သုံးပါတယ်။ FAQ အဖြေက Group၊ Bot DM၊ Channel DM အားလုံးမှာ အလုပ်လုပ်ပြီး ထည့်/ဖျက်ရန် owner private DM ကို သုံးပါ။
 <code>/faqadd မေးခွန်း | ပြန်ဖြေစေချင်တဲ့စာ</code>
 ဥပမာ — <code>/faqadd စာအုပ်ဖိုင်ရလား | ရပါတယ်ရှင်။ စာအုပ်နာမည်လေး ပြောပေးပါနော်။</code>
+<code>/teach မေးခွန်း | သင်ပေးလိုသောအဖြေ</code> — သင့်အဖြေပုံစံကို အတည်ပြုပြီး သင်ပေးရန်
+<code>/teachlist</code> — သင်ပေးထားသော Q&amp;A စာရင်း
+<code>/teachdel ID</code> — သင်ပေးထားသော Q&amp;A ဖျက်ရန်
 <code>/faqlist</code> — ထည့်ထားတဲ့ FAQ အားလုံးကြည့်ရန်
 <code>/faqdel ID</code> — FAQ ဖျက်ရန် (ဥပမာ <code>/faqdel 3</code>)
 <code>/faq</code> — <code>/faqadd</code> နဲ့ အတူတူ
@@ -3201,6 +3237,41 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
       [{ text: "🔎 စာအုပ်ရှာမယ်", callback_data: "help_search" }, { text: "✍️ စာရေးသူများ", callback_data: "help_authors" }],
       [{ text: "📚 စာအုပ်များ", callback_data: "help_books" }, { text: "📊 အခြေအနေ", callback_data: "help_stats" }],
     ] } });
+  }
+  if (["/teach", "/teachlist", "/teachdel"].includes(command)) {
+    if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ teaching command တွေကို owner admin က private Bot DM မှာပဲ သုံးနိုင်ပါတယ်။");
+    if (command === "/teachlist") {
+      const rows = await env.DB.prepare("SELECT id,trigger,answer FROM secretary_faq ORDER BY id DESC LIMIT 50").all();
+      if (!(rows.results || []).length) return reply("သင်ပေးထားတဲ့ Q&amp;A မရှိသေးပါ။");
+      const entries = rows.results.map((row) => `<code>${row.id}</code>. <b>${escapeHtml(row.trigger)}</b>\n${escapeHtml(row.answer)}`);
+      const chunks = [];
+      let current = "";
+      for (const entry of entries) {
+        const candidate = current ? `${current}\n\n${entry}` : entry;
+        if (candidate.length > 3200 && current) {
+          chunks.push(current);
+          current = entry;
+        } else current = candidate;
+      }
+      if (current) chunks.push(current);
+      for (let index = 0; index < chunks.length; index += 1) {
+        await sendMessage(env, chatId, `<b>🧠 သင်ပေးထားသော Q&amp;A (${rows.results.length}) — ${index + 1}/${chunks.length}</b>\n\n${chunks[index]}`, cleanup);
+      }
+      return null;
+    }
+    if (command === "/teachdel") {
+      const id = Number(args[0]);
+      if (!Number.isInteger(id)) return reply("သုံးပုံ: <code>/teachdel 1</code>");
+      const result = await env.DB.prepare("DELETE FROM secretary_faq WHERE id=?").bind(id).run();
+      return reply(Number(result?.meta?.changes || 0) ? `✅ သင်ပေးထားသော Q&amp;A #${id} ကို ဖျက်ပြီးပါပြီ။` : `Q&amp;A #${id} မတွေ့ပါ။`);
+    }
+    const separator = text.indexOf("|");
+    if (separator < 0) return reply("သုံးပုံ: <code>/teach မေးခွန်းအပိုင်း | သင်ပေးလိုသောအဖြေ</code>\nဥပမာ: <code>/teach EPUB ကို ဘာနဲ့ဖတ်ရမလဲ | Android ဖုန်းမှာ EPUB file ကို Download ပြီး Wow Reader နဲ့ဖတ်ပါ။</code>");
+    const trigger = text.slice(rawCommand.length, separator).trim().replace(/\s+/gu, " ");
+    const answer = text.slice(separator + 1).trim();
+    if (trigger.length < 2 || answer.length < 2 || trigger.length > 200 || answer.length > 3500) return reply("မေးခွန်းအပိုင်း ၂–၂၀၀ လုံး၊ အဖြေ ၂–၃၅၀၀ လုံးအတွင်း ထည့်ပေးပါ။");
+    await env.DB.prepare("INSERT INTO secretary_faq(trigger,answer,created_at) VALUES(?,?,?) ON CONFLICT(trigger) DO UPDATE SET answer=excluded.answer,created_at=excluded.created_at").bind(trigger, answer, Math.floor(Date.now() / 1000)).run();
+    return reply(`✅ သင့်အဖြေပုံစံကို သင်ပေးပြီးပါပြီ။\nမေးခွန်း: <b>${escapeHtml(trigger)}</b>\nအခြားသူများ ဆင်တူမေးလျှင် ဒီအဖြေပုံစံကို ပြန်သုံးပါမယ်။`);
   }
   if (["/faqadd", "/faq", "/faqdel", "/faqlist"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ command ကို owner admin က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
@@ -3498,7 +3569,7 @@ async function protectChannelDirectMessage(env, message) {
 
 const KNOWN_BOT_COMMANDS = new Set([
   "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
-  "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/linkallows", "/linkdel",
+  "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/teach", "/teachlist", "/teachdel", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
   "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
 ]);
