@@ -970,7 +970,7 @@ async function secretaryDraft(env, message) {
         temperature: 0.35,
         max_tokens: 500,
         messages: [
-          { role: "system", content: "You are a careful Burmese-speaking secretary. Draft a concise, polite reply to the customer. Do not claim to be the account owner. Do not invent prices, promises, availability, or personal facts. If the message needs the owner's decision, say that the owner will follow up. Return only the reply text, without headings or quotation marks." },
+          { role: "system", content: "You are a careful male Burmese-speaking secretary. Draft a concise, polite reply to the customer in a natural male Burmese style. Use masculine polite forms such as ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not claim to be the account owner. Do not invent prices, promises, availability, or personal facts. If the message needs the owner's decision, say that the owner will follow up. Return only the reply text, without headings or quotation marks." },
           { role: "user", content: `${context ? `Recent conversation:\n${context}\n\n` : ""}Customer message:\n${String(message.text).slice(0, 4000)}` },
         ],
       }),
@@ -1156,22 +1156,22 @@ async function sendFaqResponse(env, message, answer, cleanup = {}) {
 
 const SECRETARY_FALLBACKS = {
   greeting: [
-    "မင်္ဂလာပါရှင်။ စာပို့လာတာကို လက်ခံရရှိပါတယ်နော်။ ဘာကူညီပေးရမလဲရှင်။",
-    "မင်္ဂလာပါရှင်။ အဆင်ပြေပါသလား။ မေးချင်တာလေး ပြောပေးပါနော်။",
-    "ဟယ်လိုရှင်။ စာပို့ထားတာတွေ့ပါတယ်။ လိုအပ်တာကို ပြောလို့ရပါတယ်နော်။",
+    "မင်္ဂလာပါခင်ဗျာ။ စာပို့လာတာကို လက်ခံရရှိပါတယ်။ ဘာကူညီပေးရမလဲခင်ဗျာ။",
+    "မင်္ဂလာပါခင်ဗျာ။ အဆင်ပြေပါသလား။ မေးချင်တာလေး ပြောပေးပါခင်ဗျာ။",
+    "ဟယ်လိုခင်ဗျာ။ စာပို့ထားတာတွေ့ပါတယ်။ လိုအပ်တာကို ပြောလို့ရပါတယ်ခင်ဗျာ။",
   ],
   thanks: [
-    "ရပါတယ်ရှင်။ လိုအပ်တာရှိရင် အချိန်မရွေး ပြောလို့ရပါတယ်နော်။",
-    "ကျေးဇူးတင်စရာမလိုပါဘူးရှင်။ ကူညီပေးရတာ ဝမ်းသာပါတယ်နော်။",
+    "ရပါတယ်ခင်ဗျာ။ လိုအပ်တာရှိရင် အချိန်မရွေး ပြောလို့ရပါတယ်။",
+    "ကျေးဇူးတင်စရာမလိုပါဘူးခင်ဗျာ။ ကူညီပေးရတာ ဝမ်းသာပါတယ်။",
   ],
   general: [
-    "စာပို့လာတာ ကျေးဇူးပါရှင်။ အကြောင်းအရာလေးကို စစ်ပြီး ပြန်ဖြေပေးပါမယ်နော်။",
-    "နားလည်ပါတယ်ရှင်။ ဒီကိစ္စကို သေချာစဉ်းစားပြီး ပြန်ပြောပေးပါမယ်နော်။",
-    "မေးထားတာလေးကို လက်ခံထားပါတယ်ရှင်။ လိုအပ်တာရှိရင် ထပ်ပြောပေးပါနော်။",
-    "ဟုတ်ကဲ့ရှင်။ အကြောင်းအရာလေးကို ကြည့်ပြီး အဆင်ပြေအောင် ကူညီပေးပါမယ်နော်။",
-    "စာရောက်ပါတယ်ရှင်။ ခဏလေး စစ်ပေးပြီး ပြန်အကြောင်းကြားပါမယ်နော်။",
-    "နားလည်ပါပြီရှင်။ ပိုတိကျအောင် အသေးစိတ်လေး ပြောပေးရင် ကူညီပေးရလွယ်ပါမယ်နော်။",
-    "အခုချက်ချင်း မသေချာသေးလို့ မှားမပြောချင်ပါဘူးရှင်။ စစ်ဆေးပြီး ပြန်ဖြေပေးပါမယ်နော်။",
+    "စာပို့လာတာ ကျေးဇူးပါခင်ဗျာ။ အကြောင်းအရာလေးကို စစ်ပြီး ပြန်ဖြေပေးပါမယ်။",
+    "နားလည်ပါတယ်ခင်ဗျာ။ ဒီကိစ္စကို သေချာစဉ်းစားပြီး ပြန်ပြောပေးပါမယ်။",
+    "မေးထားတာလေးကို လက်ခံထားပါတယ်ခင်ဗျာ။ လိုအပ်တာရှိရင် ထပ်ပြောပေးပါ။",
+    "ဟုတ်ကဲ့ခင်ဗျာ။ အကြောင်းအရာလေးကို ကြည့်ပြီး အဆင်ပြေအောင် ကူညီပေးပါမယ်။",
+    "စာရောက်ပါတယ်ခင်ဗျာ။ ခဏလေး စစ်ပေးပြီး ပြန်အကြောင်းကြားပါမယ်။",
+    "နားလည်ပါပြီခင်ဗျာ။ ပိုတိကျအောင် အသေးစိတ်လေး ပြောပေးရင် ကူညီပေးရလွယ်ပါမယ်။",
+    "အခုချက်ချင်း မသေချာသေးလို့ မှားမပြောချင်ပါဘူးခင်ဗျာ။ စစ်ဆေးပြီး ပြန်ဖြေပေးပါမယ်။",
   ],
 };
 const secretaryFallbackState = new Map();
@@ -1190,7 +1190,7 @@ function secretaryFallback(message) {
 
 async function sendBusinessBookResults(env, message, query, rows) {
   const visible = rows.slice(0, BOOK_RESULTS_PER_PAGE);
-  const lines = [`<b>📚 ${escapeHtml(query)}</b> နဲ့ ကိုက်ညီတဲ့ စာအုပ် ${rows.length} အုပ် တွေ့ပါတယ်ရှင်။`, "အောက်က ခလုတ်ကနေ တိုက်ရိုက်ဖွင့်ကြည့်နိုင်ပါတယ်။"];
+  const lines = [`<b>📚 ${escapeHtml(query)}</b> နဲ့ ကိုက်ညီတဲ့ စာအုပ် ${rows.length} အုပ် တွေ့ပါတယ်ခင်ဗျာ။`, "အောက်က ခလုတ်ကနေ တိုက်ရိုက်ဖွင့်ကြည့်နိုင်ပါတယ်ခင်ဗျာ။"];
   const buttons = [];
   visible.forEach((row, index) => {
     lines.push(`\n<b>${index + 1}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}`);
@@ -1216,7 +1216,7 @@ async function openAiSecretaryReply(env, text, catalogContext = "") {
         temperature: 0.35,
         max_tokens: 500,
         messages: [
-          { role: "system", content: "You are a warm, concise Burmese-speaking secretary. Reply naturally and politely. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
+          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
           { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${String(text).slice(0, 4000)}` },
         ],
       }),
@@ -1259,7 +1259,7 @@ async function groqSecretaryReply(env, text, catalogContext = "") {
           temperature: 0.35,
           max_tokens: 500,
           messages: [
-            { role: "system", content: "You are a warm, concise Burmese-speaking secretary. Reply naturally and politely. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
+            { role: "system", content: "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
             { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${String(text).slice(0, 4000)}` },
           ],
         }),
@@ -1632,7 +1632,7 @@ async function secretaryAutoReply(env, message) {
   const rows = query.length >= 2 ? await searchBooks(env, query) : [];
   if (rows.length) return sendBusinessBookResults(env, message, query, rows);
   if (natural || slashQuery !== text) {
-    return sendBusinessMessage(env, message, `${escapeHtml(query)} နဲ့ ကိုက်ညီတဲ့ စာအုပ်ကို catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`);
+    return sendBusinessMessage(env, message, `${escapeHtml(query)} နဲ့ ကိုက်ညီတဲ့ စာအုပ်ကို catalog ထဲမှာ မတွေ့သေးပါဘူးခင်ဗျာ။`);
   }
   const faqAnswer = await findSecretaryFaq(env, text);
   if (faqAnswer) return sendBusinessMessage(env, message, escapeHtml(faqAnswer));
@@ -1656,7 +1656,7 @@ async function secretaryAutoReply(env, message) {
         temperature: 0.35,
         max_tokens: 500,
         messages: [
-          { role: "system", content: "You are a warm, concise Burmese-speaking secretary replying automatically on behalf of the account owner. Reply naturally to the customer's message. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the customer asks about a book and the catalog context is present, use it accurately and include the provided link when useful. Return only the reply text." },
+          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary replying automatically on behalf of the account owner. Reply naturally to the customer's message in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the customer asks about a book and the catalog context is present, use it accurately and include the provided link when useful. Return only the reply text." },
           { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${text.slice(0, 4000)}` },
         ],
       }),
