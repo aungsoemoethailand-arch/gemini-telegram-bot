@@ -315,6 +315,13 @@ function extractNaturalSearchQuery(text) {
   return { query, compact: normalize(query), requestedFormat: /(?:pdf|ပီဒီအက်ဖ်)/iu.test(original) ? "pdf" : "" };
 }
 
+function isExplicitSecretaryBookSearch(text) {
+  const value = String(text || "").trim();
+  if (/^\/(?:search|find)(?:@\w+)?(?:\s|$)/iu.test(value)) return true;
+  return /(?:စာအုပ်|စာရေးသူ|စာအုပ်နာမည်).*(?:ရှာပေး|ရှာပါ|ရှာချင်|ရှိလား|ရှိမရှိ|ပေးပါ|လိုချင်)/u.test(value)
+    || /(?:ရှာပေး|ရှာပါ|ရှာချင်).*(?:စာအုပ်|စာရေးသူ|စာအုပ်နာမည်)/u.test(value);
+}
+
 const REVIEW_SITE_BASE = "https://whispermmepub.github.io/Review/";
 
 function stripHtml(html) {
@@ -1626,18 +1633,19 @@ async function secretaryAutoReply(env, message) {
   if (!(await allowSecretaryReply(env, message))) return;
   const text = String(message.text).trim();
   await sendBusinessTyping(env, message);
-  const natural = extractNaturalSearchQuery(text);
+  const explicitBookSearch = isExplicitSecretaryBookSearch(text);
+  const natural = explicitBookSearch ? extractNaturalSearchQuery(text) : null;
   const slashQuery = text.replace(/^\/(?:search|find)(?:@\w+)?\s*/iu, "").trim();
   const query = String(natural?.query || (slashQuery !== text ? slashQuery : text)).trim();
-  const rows = query.length >= 2 ? await searchBooks(env, query) : [];
-  if (rows.length) return sendBusinessBookResults(env, message, query, rows);
-  if (natural || slashQuery !== text) {
+  const rows = explicitBookSearch && query.length >= 2 ? await searchBooks(env, query) : [];
+  if (explicitBookSearch && rows.length) return sendBusinessBookResults(env, message, query, rows);
+  if (explicitBookSearch && (natural || slashQuery !== text)) {
     return sendBusinessMessage(env, message, `${escapeHtml(query)} နဲ့ ကိုက်ညီတဲ့ စာအုပ်ကို catalog ထဲမှာ မတွေ့သေးပါဘူးခင်ဗျာ။`);
   }
   const faqAnswer = await findSecretaryFaq(env, text);
   if (faqAnswer) return sendBusinessMessage(env, message, escapeHtml(faqAnswer));
   const endpoint = env.AI_API_URL || "https://api.openai.com/v1/chat/completions";
-  const catalogContext = rows.slice(0, 8).map((row) => `${row.title || ""} — ${row.author || ""} — ${row.link || ""}`).join("\n");
+  const catalogContext = "";
   const groqAnswer = await groqSecretaryReply(env, text, catalogContext);
   if (groqAnswer) return sendBusinessMessage(env, message, escapeHtml(groqAnswer));
   if (!env.AI_API_KEY) {
