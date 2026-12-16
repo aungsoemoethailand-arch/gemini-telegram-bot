@@ -384,7 +384,7 @@ Telegram Business connection ရှိလျှင် Secretary Mode သည် p
 - Business connection နှင့် customer chat context ကို အသုံးပြုသည်။
 - အဖြေကို owner က approve/send သို့မဟုတ် reject လုပ်နိုင်သော flow ရှိသည်။
 - Rate limit နှင့် minimum reply interval ထည့်ထားသည်။
-- စာအုပ်မေးမြန်းမှုသည် catalog/FAQ flow ကို ဦးစားပေးနိုင်သည်။
+- Secretary Mode ဝင်လာသောစာတိုင်းကို AI က အရင်ဖတ်ရှု၊ ရည်ရွယ်ချက်နားလည်၊ ဆင်ခြင်ပြီး ပြန်ဖြေသည်။ ဤ mode တွင် catalog/book search မလုပ်ရ။
 - Personal account security အတွက် Telegram Business API permission နှင့် token/connection ကို မျှဝေခြင်း မပြုရ။
 - Personal DM သို့ customer စာလာပို့သည့် Secretary Mode အဖြေများသည် ယောက်ျားလေးစကားပြောဟန် (`ခင်ဗျာ`၊ `ပါဗျာ`) ကို အသုံးပြုရမည်။ မိန်းကလေးဟန် `ရှင်` ကို မသုံးရ။
 

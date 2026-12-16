@@ -1633,17 +1633,6 @@ async function secretaryAutoReply(env, message) {
   if (!(await allowSecretaryReply(env, message))) return;
   const text = String(message.text).trim();
   await sendBusinessTyping(env, message);
-  const explicitBookSearch = isExplicitSecretaryBookSearch(text);
-  const natural = explicitBookSearch ? extractNaturalSearchQuery(text) : null;
-  const slashQuery = text.replace(/^\/(?:search|find)(?:@\w+)?\s*/iu, "").trim();
-  const query = String(natural?.query || (slashQuery !== text ? slashQuery : text)).trim();
-  const rows = explicitBookSearch && query.length >= 2 ? await searchBooks(env, query) : [];
-  if (explicitBookSearch && rows.length) return sendBusinessBookResults(env, message, query, rows);
-  if (explicitBookSearch && (natural || slashQuery !== text)) {
-    return sendBusinessMessage(env, message, `${escapeHtml(query)} နဲ့ ကိုက်ညီတဲ့ စာအုပ်ကို catalog ထဲမှာ မတွေ့သေးပါဘူးခင်ဗျာ။`);
-  }
-  const faqAnswer = await findSecretaryFaq(env, text);
-  if (faqAnswer) return sendBusinessMessage(env, message, escapeHtml(faqAnswer));
   const endpoint = env.AI_API_URL || "https://api.openai.com/v1/chat/completions";
   const catalogContext = "";
   const groqAnswer = await groqSecretaryReply(env, text, catalogContext);
@@ -1664,7 +1653,7 @@ async function secretaryAutoReply(env, message) {
         temperature: 0.35,
         max_tokens: 500,
         messages: [
-          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary replying automatically on behalf of the account owner. Reply naturally to the customer's message in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the customer asks about a book and the catalog context is present, use it accurately and include the provided link when useful. Return only the reply text." },
+          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary replying automatically on behalf of the account owner. Read and understand the customer's entire message, infer the intent, and answer helpfully and naturally in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not perform catalog/book searches in this Secretary Mode. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the owner must decide, say that the owner will follow up. Return only the reply text." },
           { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${text.slice(0, 4000)}` },
         ],
       }),
