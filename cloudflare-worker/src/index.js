@@ -460,6 +460,7 @@ function adminId(env) {
 }
 
 const BOT_SETTING_DEFS = [
+  ["dm_search", "🔎 Bot DM Catalog Search", "DM_SEARCH_ENABLED"],
   ["morning", "🌅 Morning Greeting", "ENABLE_MORNING_GREETING"],
   ["group_ai", "🤖 Group AI", "GROUP_AI_ENABLED"],
   ["dm_ai", "💬 Bot DM AI", "DM_AI_ENABLED"],
@@ -490,6 +491,18 @@ async function setRuntimeSetting(env, key, enabled, userId) {
 
 function settingDefault(env, envKey) {
   return env[envKey] !== "false" && env[envKey] !== "0";
+}
+
+function isBotDmMessage(message) {
+  return message?.chat?.type === "private" && !message?.chat?.is_direct_messages;
+}
+
+function botDmCatalogSearchEnabled(env) {
+  return runtimeSetting(env, "dm_search", settingDefault(env, "DM_SEARCH_ENABLED"));
+}
+
+function botDmSearchRedirectText() {
+  return "Bot DM မှာ စာအုပ်ရှာဖွေမှုကို ပိတ်ထားပါတယ်။ စာအုပ်ရှာရန် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပေးပါ။";
 }
 
 async function settingsMenu(env, message, edit = false) {
@@ -3178,6 +3191,7 @@ async function handleCommand(env, message) {
 <code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
 <code>/stats</code> — catalog အခြေအနေ
 <code>/popular</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ
+Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
 
 <b>🤖 AI အမေးအဖြေ</b>
 Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို့မဟုတ် message အစမှာ <code>/</code> ခံပြီး မေးမှ AI ဖြေပါမယ်။ Bot ရဲ့အဖြေကို reply လုပ်ပြီး ဆက်မေးနိုင်ပါတယ်။ Member တစ်ယောက်နဲ့တစ်ယောက် reply လုပ်တာကို bot မဝင်ဖြေပါ။
@@ -3456,6 +3470,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     return reply(await popularSearchReport(env, message, period));
   }
   if (command === "/search" || command === "/find") {
+    if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env)) return reply(botDmSearchRedirectText());
     if (isGroupMessage(message)) {
       return reply("စာအုပ် ရှာဖွေမှုများကို Channel Direct Message - http://t.me/TheBookR?direct နှင့် Bot DM - @wowgeminiai_bot မှာ တိုက်ရိုက် ရှာသုံးနိုင်ပါတယ်။");
     }
@@ -3669,6 +3684,7 @@ async function handleMessage(env, message) {
   await sendTyping(env, message);
   const natural = extractNaturalSearchQuery(queryText);
   if (natural) {
+    if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env)) return sendMessage(env, message.chat.id, botDmSearchRedirectText(), cleanup);
     if (!allowCatalogSearch(message)) return null;
     if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message), cleanup);
     recordPopularSearch(env, message, natural.query).catch((error) => console.error("Popular natural search record failed", error?.message || "unknown error"));
@@ -3681,6 +3697,9 @@ async function handleMessage(env, message) {
     ? runtimeSetting(env, "channel_ai", env.CHANNEL_DM_AI_ENABLED === "true")
     : message?.chat?.type === "private" && runtimeSetting(env, "dm_ai", env.DM_AI_ENABLED === "true");
   const looksLikeGeneralQuestion = /[?？]|ဘာလဲ|ဘာတွေလဲ|အကြောင်း|ဘယ်လို|ရှင်းပြ|ပြောပြ|သိချင်|ရမလဲ|မင်္ဂလာ|hello|ဟယ်လို|help/iu.test(queryText);
+  if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env) && !looksLikeGeneralQuestion) {
+    return sendMessage(env, message.chat.id, botDmSearchRedirectText(), cleanup);
+  }
   const directRows = await searchBooks(env, queryText);
   if (directRows.length) {
     if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message), cleanup);

@@ -17,6 +17,7 @@
 - `/search` နှင့် `/find` သုံးနိုင်သည်။
 - Bot DM search သည် quota စနစ်ဖွင့်ထားလျှင် တစ် user လျှင် တစ်နေ့ ၁၀ ကြိမ် ဖြစ်သည်။
 - Bot DM search quota ကို `/searchquota off` ဖြင့် ပိတ်ထားလျှင် unlimited ဖြစ်သည်။
+- Bot DM catalog search ကို Settings ထဲရှိ `Bot DM Catalog Search` button ဖြင့် on/off လုပ်နိုင်သည်။ ပိတ်ထားလျှင် Bot DM တွင် ရှာဖွေမှုအစား Channel Direct Message သို့ လမ်းညွှန်သည်။
 - General text question များကို AI ဖြေနိုင်သည်။
 - AI quota သည် ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၅ messages ဖြစ်သည်။
 - Bot owner နှင့် AI unlimited စာရင်းဝင် user များသည် AI အကန့်အသတ်မရှိ သုံးနိုင်သည်။
