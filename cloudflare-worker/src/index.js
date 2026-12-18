@@ -2139,9 +2139,16 @@ async function findClosestBooks(env, query, limit = 3, minimumScore = null) {
       const titleScore = similarityScore(needle, entry.title);
       const authorScore = Math.max(similarityScore(needle, entry.author), similarityScore(needle, entry.authorCore));
       const score = Math.max(titleScore, authorScore * 0.96);
-      return { row: entry.row, score, titleScore, authorScore };
+      return { row: entry.row, title: entry.title, score, titleScore, authorScore };
     })
-    .filter((item) => item.score >= (minimumScore ?? (needle.length >= 8 ? 0.54 : 0.68)))
+    .filter((item) => {
+      if (minimumScore === null) return item.score >= (needle.length >= 8 ? 0.54 : 0.68);
+      // Very short titles such as “မ” are not useful nearest matches for an
+      // unrelated query. Only allow them when the user searched that title
+      // exactly or the title itself is an exceptionally close match.
+      if (item.title.length <= 3 && item.title !== needle && item.titleScore < 0.9) return false;
+      return item.score >= minimumScore;
+    })
     .sort((a, b) => b.score - a.score)
     .filter((item, index, all) => index === all.findIndex((candidate) => normalize(candidate.row.title) === normalize(item.row.title) && normalize(candidate.row.author) === normalize(item.row.author)))
     .slice(0, limit)
