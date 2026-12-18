@@ -192,6 +192,9 @@ function normalize(value) {
   return normalizeMyanmarInput(value)
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "")
     .replace(/[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu, "")
+    // Myanmar search tolerates omitted/extra tone marks entered by
+    // different keyboards: း (U+1038) and ့ (U+1037).
+    .replace(/[\u1037\u1038]/gu, "")
     .toLowerCase()
     .replace(/[\s\-–—_.,၊။:;!?()[\]{}"'`/\\|+*=<>၊။၊]+/gu, "");
 }
