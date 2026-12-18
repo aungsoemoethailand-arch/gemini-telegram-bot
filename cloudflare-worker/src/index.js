@@ -181,7 +181,10 @@ function normalizeMyanmarInput(value) {
     .replace(/\u103a\u1037/gu, "\u1037\u103a")
     .replace(/\u1037\u1038/gu, "\u1038\u1037")
     // Keyboard variants can encode ဇော် as ဇေါ် (ါ vs ာ).
-    .replace(/\u102b\u103a/gu, "\u102c\u103a");
+    .replace(/\u102b\u103a/gu, "\u102c\u103a")
+    // Equivalent Burmese conjunction spellings should search identically:
+    // နှင့် / နှင့် / နဲ့ are commonly entered by different keyboards.
+    .replace(/နှင့်|နှင့်|နဲ့/gu, "နဲ့");
   return text;
 }
 
@@ -2120,7 +2123,7 @@ function similarityScore(left, right) {
   return 1 - (distance / Math.max(a.length, b.length));
 }
 
-async function findClosestBooks(env, query, limit = 3) {
+async function findClosestBooks(env, query, limit = 3, minimumScore = null) {
   const now = Date.now();
   if (!bookRowsCache || now - bookRowsCacheAt > 30000) {
     const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,raw_text FROM books ORDER BY id DESC LIMIT 2000").all();
@@ -2138,7 +2141,7 @@ async function findClosestBooks(env, query, limit = 3) {
       const score = Math.max(titleScore, authorScore * 0.96);
       return { row: entry.row, score, titleScore, authorScore };
     })
-    .filter((item) => item.score >= (needle.length >= 8 ? 0.54 : 0.68))
+    .filter((item) => item.score >= (minimumScore ?? (needle.length >= 8 ? 0.54 : 0.68)))
     .sort((a, b) => b.score - a.score)
     .filter((item, index, all) => index === all.findIndex((candidate) => normalize(candidate.row.title) === normalize(item.row.title) && normalize(candidate.row.author) === normalize(item.row.author)))
     .slice(0, limit)
@@ -2146,7 +2149,10 @@ async function findClosestBooks(env, query, limit = 3) {
 }
 
 async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "", chatType = "private") {
-  const suggestions = await findClosestBooks(env, query);
+  // Channel DM may use fuzzy recovery only for a high-confidence typo match;
+  // unrelated nearest books must still remain hidden there.
+  const minimumScore = chatType === "channel_dm" ? 0.78 : null;
+  const suggestions = await findClosestBooks(env, query, 3, minimumScore);
   if (!suggestions.length) return null;
   const token = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
   const stored = JSON.stringify({ kind: "fuzzy", query: String(query || ""), suggestions: suggestions.slice(0, 3) });
@@ -2460,9 +2466,9 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   const rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
   if (!rows.length) {
     const name = `<b>${escapeHtml(query)}</b>`;
-    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။`, cleanup);
     const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention, chatType);
     if (fuzzy) return fuzzy;
+    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။`, cleanup);
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${name} — ${nextNoResult(chatId)}`, cleanup);
   }
   const pageSize = BOOK_RESULTS_PER_PAGE;
