@@ -2460,7 +2460,7 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   const rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
   if (!rows.length) {
     const name = `<b>${escapeHtml(query)}</b>`;
-    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} သည် Channel Database ထဲတွင် မရှိသေးပါ။`, cleanup);
+    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။`, cleanup);
     const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention, chatType);
     if (fuzzy) return fuzzy;
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${name} — ${nextNoResult(chatId)}`, cleanup);
