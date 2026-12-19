@@ -164,14 +164,15 @@ async function isBookishDiscussionMember(env, userId) {
 
 function channelSearchQuotaMessage(message, env) {
   const mention = userMention(message?.from);
-  if (runtimeSetting(env, "member_search_unlimited", true)) {
+  const memberMode = Boolean(message?.chat?.is_direct_messages) && runtimeSetting(env, "member_search_unlimited", true);
+  if (memberMode) {
     return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ် ပြည့်သွားပါပြီ။ Bookish Discussion Group member များသာ အကန့်အသတ်မရှိ ရှာနိုင်ပါတယ်။ Unlimited ရှာလိုပါက group ထဲဝင်ပြီး member ဖြစ်ထားပေးပါနော်။`;
   }
   return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ၁၀ ကြိမ် ပြည့်သွားပါပြီရှင်။ တစ်ရက်စာ ရှာနိုင်ခွင့်ကုန်သွားပါပြီ။ နောက်နေ့မှ ပြန်ရှာပေးပါနော်။`;
 }
 
-function channelSearchQuotaExtra(env, cleanup = {}) {
-  if (!runtimeSetting(env, "member_search_unlimited", true)) return cleanup;
+function channelSearchQuotaExtra(env, message, cleanup = {}) {
+  if (!message?.chat?.is_direct_messages || !runtimeSetting(env, "member_search_unlimited", true)) return cleanup;
   return {
     ...cleanup,
     reply_markup: { inline_keyboard: [[{ text: "📚 Bookish Discussion Group သို့ဝင်ရန်", url: BOOKISH_DISCUSSION_GROUP_INVITE }]] },
@@ -488,6 +489,7 @@ function adminId(env) {
 
 const BOT_SETTING_DEFS = [
   ["dm_search", "🔎 Bot DM Catalog Search", "DM_SEARCH_ENABLED"],
+  ["search_quota", "🔢 Search Limit (Bot DM + Channel DM)", "SEARCH_QUOTA_ENABLED"],
   ["morning", "🌅 Morning Greeting", "ENABLE_MORNING_GREETING"],
   ["group_ai", "🤖 Group AI", "GROUP_AI_ENABLED"],
   ["dm_ai", "💬 Bot DM AI", "DM_AI_ENABLED"],
@@ -3190,7 +3192,7 @@ async function handleCommand(env, message) {
     const enabled = mode === "on";
     await setRuntimeSetting(env, "search_quota", enabled, message.from.id);
     return reply(enabled
-      ? "✅ Bot DM နှင့် Channel Direct Message search quota ကို ဖွင့်ပြီးပါပြီ။ User တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် ရှာနိုင်ပါမယ်။"
+      ? "✅ Search limit ကို ဖွင့်ပြီးပါပြီ။ Bot DM မှာ ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်၊ Channel Direct Message မှာ group member မဟုတ်သူ ၇ ကြိမ်သာ ရှာနိုင်ပါမယ်။ Bookish Discussion Group member များက Channel Direct Message မှာ unlimited ရှာနိုင်ပါမယ်။"
       : "✅ Bot DM နှင့် Channel Direct Message search quota ကို ပိတ်ပြီးပါပြီ။ Search ကို အကန့်အသတ်မရှိ သုံးနိုင်ပါမယ်။");
   }
   if (command === "/aicheck") {
@@ -3513,7 +3515,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     }
     if (!query) return reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
     if (!allowCatalogSearch(message)) return null;
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, chatId, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, chatId, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
     recordPopularSearch(env, message, query).catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
     return sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: searchChatType(message) });
   }
@@ -3723,7 +3725,7 @@ async function handleMessage(env, message) {
   if (natural) {
     if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env)) return sendMessage(env, message.chat.id, botDmSearchRedirectText(), cleanup);
     if (!allowCatalogSearch(message)) return null;
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
     recordPopularSearch(env, message, natural.query).catch((error) => console.error("Popular natural search record failed", error?.message || "unknown error"));
     const naturalRows = await searchBooks(env, natural.query);
     if (naturalRows.length) return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: searchChatType(message) }, naturalRows, natural.requestedFormat);
@@ -3739,12 +3741,12 @@ async function handleMessage(env, message) {
   }
   const directRows = await searchBooks(env, queryText);
   if (directRows.length) {
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
     if (!looksLikeGeneralQuestion) recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
     return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
   }
   if (!looksLikeGeneralQuestion) {
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
     recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
   }
   if (directAiEnabled && looksLikeGeneralQuestion) {
