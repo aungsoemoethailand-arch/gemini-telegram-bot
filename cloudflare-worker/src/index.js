@@ -505,6 +505,11 @@ function botDmSearchRedirectText() {
   return "Bot DM မှာ စာအုပ်ရှာဖွေမှုကို ပိတ်ထားပါတယ်။ စာအုပ်ရှာရန် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပေးပါ။";
 }
 
+function channelEnglishSearchHint(query, chatType) {
+  if (chatType !== "channel_dm" || !/[A-Za-z]/u.test(String(query || ""))) return "";
+  return "English လို ရေးထားတဲ့ စာအုပ်/စာရေးသူနာမည် မတွေ့ပါက မြန်မာလို ရေးပြီး ထပ်ရှာပေးပါနော်။";
+}
+
 async function settingsMenu(env, message, edit = false) {
   await refreshRuntimeSettings(env);
   const rows = BOT_SETTING_DEFS.map(([key, label, envKey]) => {
@@ -2183,14 +2188,15 @@ async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, stored, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Fuzzy search session persistence skipped", error?.message || "unknown error"));
-  const lines = [`🔎 <b>${escapeHtml(query)}</b> ကို Catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`, `အနီးစပ်ဆုံး စာအုပ်တွေကို အောက်မှာ ပြထားပါတယ်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "မှန်ကန်တဲ့ စာအုပ်ကို ရွေးပေးပါရှင်။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပေးပါ။"];
+  const englishHint = channelEnglishSearchHint(query, chatType);
+  const lines = [`🔎 <b>${escapeHtml(query)}</b> ကို Catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`, englishHint, `အနီးစပ်ဆုံး စာအုပ်တွေကို အောက်မှာ ပြထားပါတယ်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "မှန်ကန်တဲ့ စာအုပ်ကို ရွေးပေးပါရှင်။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပေးပါ။`].filter(Boolean);
   const buttons = suggestions.map((row, index) => [{ text: `${index + 1}. ${`${row.title || "စာအုပ်"} - ${row.author || "စာရေးသူမသိ"}`.slice(0, 58)}`, callback_data: `fuzzy:yes:${token}:${index}` }]);
   buttons.push([{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }]);
   if (richSearchEnabled(env, chatType)) {
     try {
       const blocks = [
         { type: "heading", size: 2, text: mention ? richMentionText(mention, `🔎 ${query}`) : `🔎 ${query}` },
-        { type: "paragraph", text: "ဒီစာအုပ်နာမည်ကို Catalog ထဲမှာ အတိအကျ မတွေ့သေးပါဘူးရှင်။ အနီးစပ်ဆုံးစာအုပ်တွေကို ပြထားပါတယ်။" },
+        { type: "paragraph", text: `ဒီစာအုပ်နာမည်ကို Catalog ထဲမှာ အတိအကျ မတွေ့သေးပါဘူးရှင်။${englishHint ? `\n${englishHint}` : ""}\nအနီးစပ်ဆုံးစာအုပ်တွေကို ပြထားပါတယ်။` },
       ];
       suggestions.forEach((row, index) => {
         const title = String(row.title || "စာအုပ်");
@@ -2491,7 +2497,10 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     const name = `<b>${escapeHtml(query)}</b>`;
     const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention, chatType);
     if (fuzzy) return fuzzy;
-    if (chatType === "channel_dm") return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။`, cleanup);
+    if (chatType === "channel_dm") {
+      const englishHint = channelEnglishSearchHint(query, chatType);
+      return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။${englishHint ? `\n\n${englishHint}` : ""}`, cleanup);
+    }
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${name} — ${nextNoResult(chatId)}`, cleanup);
   }
   const pageSize = BOOK_RESULTS_PER_PAGE;
