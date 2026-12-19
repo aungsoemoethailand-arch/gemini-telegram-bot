@@ -2189,7 +2189,7 @@ async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, stored, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Fuzzy search session persistence skipped", error?.message || "unknown error"));
   const englishHint = channelEnglishSearchHint(query, chatType);
-  const lines = [`🔎 <b>${escapeHtml(query)}</b> ကို Catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`, englishHint, `အနီးစပ်ဆုံး စာအုပ်တွေကို အောက်မှာ ပြထားပါတယ်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "မှန်ကန်တဲ့ စာအုပ်ကို ရွေးပေးပါရှင်။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပေးပါ။`].filter(Boolean);
+  const lines = [`🔎 <b>${escapeHtml(query)}</b> ကို Catalog ထဲမှာ မတွေ့သေးပါဘူးရှင်။`, englishHint, `အနီးစပ်ဆုံး စာအုပ်တွေကို အောက်မှာ ပြထားပါတယ်။`, "", ...suggestions.map((row, index) => `📖 <b>${index + 1}. ${escapeHtml(row.title || "စာအုပ်")} - ${escapeHtml(row.author || "စာရေးသူမသိ")}</b>`), "", "မှန်ကန်တဲ့ စာအုပ်ကို ရွေးပေးပါရှင်။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပေးပါ။"].filter(Boolean);
   const buttons = suggestions.map((row, index) => [{ text: `${index + 1}. ${`${row.title || "စာအုပ်"} - ${row.author || "စာရေးသူမသိ"}`.slice(0, 58)}`, callback_data: `fuzzy:yes:${token}:${index}` }]);
   buttons.push([{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }]);
   if (richSearchEnabled(env, chatType)) {
