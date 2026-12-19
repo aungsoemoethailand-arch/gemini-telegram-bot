@@ -135,7 +135,7 @@ async function reserveChannelSearchQuota(env, message) {
   if (adminId(env) && userId === adminId(env)) return true;
   const premium = await env.DB.prepare("SELECT user_id FROM channel_search_premium_users WHERE user_id=?").bind(userId).first();
   if (premium?.user_id) return true;
-  const memberUnlimited = runtimeSetting(env, "member_search_unlimited", true);
+  const memberUnlimited = Boolean(message?.chat?.is_direct_messages) && runtimeSetting(env, "member_search_unlimited", true);
   if (memberUnlimited && await isBookishDiscussionMember(env, userId)) return true;
   const dailyLimit = memberUnlimited ? NON_MEMBER_DAILY_SEARCH_LIMIT : 10;
   // Bot DM and Channel Direct Message search quota reset at Myanmar Standard Time midnight (UTC+06:30).
