@@ -179,6 +179,24 @@ function channelSearchQuotaExtra(env, message, cleanup = {}) {
   };
 }
 
+async function sendChannelQuotaResponse(env, message, cleanup = {}) {
+  const chatId = message?.chat?.id;
+  const richEnabled = Boolean(message?.chat?.is_direct_messages)
+    && runtimeSetting(env, "member_search_unlimited", true)
+    && richSearchEnabled(env, "channel_dm");
+  if (richEnabled) {
+    const mention = userMention(message?.from);
+    const blocks = [
+      { type: "heading", size: 2, text: mention ? richMentionText(mention, "🔒 ရှာဖွေမှုကန့်သတ်ချက်") : "🔒 ရှာဖွေမှုကန့်သတ်ချက်" },
+      { type: "paragraph", text: `ဒီနေ့ စာအုပ်ရှာဖွေမှု ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ် ပြည့်သွားပါပြီ။` },
+      { type: "paragraph", text: "Bookish Discussion Group member များသာ Channel Direct Message မှာ အကန့်အသတ်မရှိ ရှာနိုင်ပါတယ်။ Unlimited ရှာလိုပါက group ထဲဝင်ပြီး member ဖြစ်ထားပေးပါနော်။" },
+      { type: "buttons", align: "center", buttons: [{ text: "📚 Bookish Discussion Group သို့ ဝင်ရန်", url: BOOKISH_DISCUSSION_GROUP_INVITE }] },
+    ];
+    try { return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup); } catch (error) { console.log("Rich quota message failed; using HTML fallback", error?.message || "unknown error"); }
+  }
+  return sendMessage(env, chatId, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
+}
+
 function queueAiReply(task) {
   const run = aiReplyQueue.then(async () => {
     const result = await task();
@@ -3515,7 +3533,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     }
     if (!query) return reply("သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
     if (!allowCatalogSearch(message)) return null;
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, chatId, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendChannelQuotaResponse(env, message, cleanup);
     recordPopularSearch(env, message, query).catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
     return sendSearch(env, chatId, query, cleanup, false, { user: message.from, chatType: searchChatType(message) });
   }
@@ -3725,7 +3743,7 @@ async function handleMessage(env, message) {
   if (natural) {
     if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env)) return sendMessage(env, message.chat.id, botDmSearchRedirectText(), cleanup);
     if (!allowCatalogSearch(message)) return null;
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendChannelQuotaResponse(env, message, cleanup);
     recordPopularSearch(env, message, natural.query).catch((error) => console.error("Popular natural search record failed", error?.message || "unknown error"));
     const naturalRows = await searchBooks(env, natural.query);
     if (naturalRows.length) return sendSearch(env, message.chat.id, natural.query, cleanup, false, { user: message.from, chatType: searchChatType(message) }, naturalRows, natural.requestedFormat);
@@ -3741,12 +3759,12 @@ async function handleMessage(env, message) {
   }
   const directRows = await searchBooks(env, queryText);
   if (directRows.length) {
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendChannelQuotaResponse(env, message, cleanup);
     if (!looksLikeGeneralQuestion) recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
     return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
   }
   if (!looksLikeGeneralQuestion) {
-    if (!await reserveChannelSearchQuota(env, message)) return sendMessage(env, message.chat.id, channelSearchQuotaMessage(message, env), channelSearchQuotaExtra(env, message, cleanup));
+    if (!await reserveChannelSearchQuota(env, message)) return sendChannelQuotaResponse(env, message, cleanup);
     recordPopularSearch(env, message, queryText).catch((error) => console.error("Popular text search record failed", error?.message || "unknown error"));
   }
   if (directAiEnabled && looksLikeGeneralQuestion) {
