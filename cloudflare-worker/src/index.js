@@ -3213,9 +3213,13 @@ async function handleCommand(env, message) {
   const cleanup = { ...(isGroupMessage(message) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}), ...directMessageExtra(message) };
   const reply = (text, extra = {}) => sendMessage(env, chatId, text, { ...cleanup, ...extra });
   if (await handleGuardianCommand(env, message, command, args, reply)) return null;
-  if (["/settings", "/on", "/morningon", "/morningoff"].includes(command)) {
+  if (command === "/settings") {
+    const allowedChat = message.chat.type === "private" || isGroupMessage(message);
+    if (!allowedChat || !(await isBotAdmin(env, message.from))) return reply("ဒီ Settings ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    return settingsMenu(env, message);
+  }
+  if (["/on", "/morningon", "/morningoff"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ Settings command တွေကို Bot owner က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
-    if (command === "/settings") return settingsMenu(env, message);
     await setRuntimeSetting(env, "morning", command !== "/morningoff", message.from.id);
     return reply(command === "/morningoff" ? "✅ Group Morning Greeting ကို ပိတ်ပြီးပါပြီ။" : "✅ Group Morning Greeting ကို ဖွင့်ပြီးပါပြီ။");
   }
@@ -3814,8 +3818,9 @@ async function handleCallback(env, query) {
   rememberChat(env, message.chat).catch(() => {});
   const quotaMatch = String(action || "").match(/^setting:quota:(\d+)$/);
   if (quotaMatch) {
-    if (message.chat.type !== "private" || !(await isAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
     }
     const value = Number(quotaMatch[1]);
     if (![1, 2, 5, 10, 20].includes(value)) return settingsMenu(env, message, true);
@@ -3824,8 +3829,9 @@ async function handleCallback(env, query) {
   }
   const settingMatch = String(action || "").match(/^setting:toggle:([a-z_]+)$/);
   if (settingMatch) {
-    if (message.chat.type !== "private" || !(await isAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
     }
     const definition = BOT_SETTING_DEFS.find(([key]) => key === settingMatch[1]);
     if (!definition) return settingsMenu(env, message, true);
