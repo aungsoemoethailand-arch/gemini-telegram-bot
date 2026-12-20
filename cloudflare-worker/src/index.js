@@ -5,7 +5,7 @@ const BOOK_RESULTS_PER_PAGE = 5;
 const BOOK_RESULTS_INLINE_LIMIT = 5;
 const BOOKISH_DISCUSSION_GROUP_ID = "-1004383732608";
 const BOOKISH_DISCUSSION_GROUP_INVITE = "https://t.me/+x-0-C906GVoxM2Vl";
-const NON_MEMBER_DAILY_SEARCH_LIMIT = 7;
+const NON_MEMBER_DAILY_SEARCH_LIMIT = 2;
 
 const SEARCH_INTROS = [
   "စာအုပ်စာရင်းကို ရှာပေးထားပါတယ်ရှင်။",
@@ -3210,7 +3210,7 @@ async function handleCommand(env, message) {
     const enabled = mode === "on";
     await setRuntimeSetting(env, "search_quota", enabled, message.from.id);
     return reply(enabled
-      ? "✅ Search limit ကို ဖွင့်ပြီးပါပြီ။ Bot DM မှာ ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်၊ Channel Direct Message မှာ group member မဟုတ်သူ ၇ ကြိမ်သာ ရှာနိုင်ပါမယ်။ Bookish Discussion Group member များက Channel Direct Message မှာ unlimited ရှာနိုင်ပါမယ်။"
+      ? `✅ Search limit ကို ဖွင့်ပြီးပါပြီ။ Bot DM မှာ ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်၊ Channel Direct Message မှာ group member မဟုတ်သူ ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ်သာ ရှာနိုင်ပါမယ်။ Bookish Discussion Group member များက Channel Direct Message မှာ unlimited ရှာနိုင်ပါမယ်။`
       : "✅ Bot DM နှင့် Channel Direct Message search quota ကို ပိတ်ပြီးပါပြီ။ Search ကို အကန့်အသတ်မရှိ သုံးနိုင်ပါမယ်။");
   }
   if (command === "/aicheck") {
