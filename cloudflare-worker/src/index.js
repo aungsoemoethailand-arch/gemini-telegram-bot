@@ -29,6 +29,7 @@ const userWriteCache = new Map();
 const searchThrottle = new Map();
 const searchSessionCache = new Map();
 const runtimeSettingsCache = new Map();
+const runtimeSettingsValues = new Map();
 let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
 let bookRowsCache = null;
@@ -137,7 +138,7 @@ async function reserveChannelSearchQuota(env, message) {
   if (premium?.user_id) return true;
   const memberUnlimited = Boolean(message?.chat?.is_direct_messages) && runtimeSetting(env, "member_search_unlimited", true);
   if (memberUnlimited && await isBookishDiscussionMember(env, userId)) return true;
-  const dailyLimit = memberUnlimited ? NON_MEMBER_DAILY_SEARCH_LIMIT : 10;
+  const dailyLimit = memberUnlimited ? nonMemberDailySearchLimit(env) : 10;
   // Bot DM and Channel Direct Message search quota reset at Myanmar Standard Time midnight (UTC+06:30).
   const day = new Date(Date.now() + (6.5 * 60 * 60 * 1000)).toISOString().slice(0, 10);
   const now = Math.floor(Date.now() / 1000);
@@ -166,7 +167,7 @@ function channelSearchQuotaMessage(message, env) {
   const mention = userMention(message?.from);
   const memberMode = Boolean(message?.chat?.is_direct_messages) && runtimeSetting(env, "member_search_unlimited", true);
   if (memberMode) {
-    return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ် ပြည့်သွားပါပြီ။ Bookish Discussion Group member များသာ အကန့်အသတ်မရှိ ရှာနိုင်ပါတယ်။ Unlimited ရှာလိုပါက group ထဲဝင်ပြီး member ဖြစ်ထားပေးပါနော်။`;
+    return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ${nonMemberDailySearchLimit(env)} ကြိမ် ပြည့်သွားပါပြီ။ Bookish Discussion Group member များသာ အကန့်အသတ်မရှိ ရှာနိုင်ပါတယ်။ Unlimited ရှာလိုပါက group ထဲဝင်ပြီး member ဖြစ်ထားပေးပါနော်။`;
   }
   return `${mention ? `${mention} ` : ""}ဒီနေ့ စာအုပ်ရှာဖွေမှု ၁၀ ကြိမ် ပြည့်သွားပါပြီရှင်။ တစ်ရက်စာ ရှာနိုင်ခွင့်ကုန်သွားပါပြီ။ နောက်နေ့မှ ပြန်ရှာပေးပါနော်။`;
 }
@@ -188,7 +189,7 @@ async function sendChannelQuotaResponse(env, message, cleanup = {}) {
     const mention = userMention(message?.from);
     const blocks = [
       { type: "heading", size: 2, text: mention ? richMentionText(mention, "🔒 ရှာဖွေမှုကန့်သတ်ချက်") : "🔒 ရှာဖွေမှုကန့်သတ်ချက်" },
-      { type: "paragraph", text: `ဒီနေ့ စာအုပ်ရှာဖွေမှု ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ် ပြည့်သွားပါပြီ။` },
+      { type: "paragraph", text: `ဒီနေ့ စာအုပ်ရှာဖွေမှု ${nonMemberDailySearchLimit(env)} ကြိမ် ပြည့်သွားပါပြီ။` },
       { type: "paragraph", text: "Bookish Discussion Group member များသာ Channel Direct Message မှာ အကန့်အသတ်မရှိ ရှာနိုင်ပါတယ်။ Unlimited ရှာလိုပါက group ထဲဝင်ပြီး member ဖြစ်ထားပေးပါနော်။" },
       { type: "buttons", align: "center", buttons: [{ text: "📚 Bookish Discussion Group သို့ ဝင်ရန်", url: BOOKISH_DISCUSSION_GROUP_INVITE }] },
     ];
@@ -521,7 +522,12 @@ const BOT_SETTING_DEFS = [
 async function refreshRuntimeSettings(env, force = false) {
   if (!force && Date.now() - runtimeSettingsLoadedAt < 30000) return;
   const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM bot_settings").all();
-  for (const row of rows.results || []) runtimeSettingsCache.set(String(row.setting_key), String(row.setting_value) === "1");
+  for (const row of rows.results || []) {
+    const key = String(row.setting_key);
+    const value = String(row.setting_value);
+    runtimeSettingsCache.set(key, value === "1");
+    runtimeSettingsValues.set(key, value);
+  }
   runtimeSettingsLoadedAt = Date.now();
 }
 
@@ -529,11 +535,26 @@ function runtimeSetting(env, key, fallback) {
   return runtimeSettingsCache.has(key) ? runtimeSettingsCache.get(key) : fallback;
 }
 
+function nonMemberDailySearchLimit(env) {
+  const configured = Number(runtimeSettingsValues.get("non_member_search_limit"));
+  return [1, 2, 5, 10, 20].includes(configured) ? configured : NON_MEMBER_DAILY_SEARCH_LIMIT;
+}
+
 async function setRuntimeSetting(env, key, enabled, userId) {
   await env.DB.prepare(
     "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
   ).bind(key, enabled ? "1" : "0", String(userId || ""), Math.floor(Date.now() / 1000)).run();
   runtimeSettingsCache.set(key, Boolean(enabled));
+  runtimeSettingsValues.set(key, enabled ? "1" : "0");
+  runtimeSettingsLoadedAt = Date.now();
+}
+
+async function setRuntimeSettingValue(env, key, value, userId) {
+  const settingValue = String(value);
+  await env.DB.prepare(
+    "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
+  ).bind(key, settingValue, String(userId || ""), Math.floor(Date.now() / 1000)).run();
+  runtimeSettingsValues.set(key, settingValue);
   runtimeSettingsLoadedAt = Date.now();
 }
 
@@ -564,7 +585,12 @@ async function settingsMenu(env, message, edit = false) {
     const enabled = runtimeSetting(env, key, settingDefault(env, envKey));
     return [{ text: `${enabled ? "✅" : "❌"} ${label}`, callback_data: `setting:toggle:${key}` }];
   });
-  const text = "<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်";
+  const selectedQuota = nonMemberDailySearchLimit(env);
+  rows.push([1, 2, 5, 10, 20].map((value) => ({
+    text: `${value === selectedQuota ? "✅ " : ""}${value} ကြိမ်/နေ့`,
+    callback_data: `setting:quota:${value}`,
+  })));
+  const text = `<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်\n\n<b>👥 Non-member Daily Search Quota</b>\nလက်ရှိ: <b>${selectedQuota} ကြိမ်/နေ့</b>\nအပေါ်က ဂဏန်း button တွေထဲက ရွေးပြီး ပြောင်းနိုင်ပါတယ်။`;
   const extra = { reply_markup: { inline_keyboard: rows } };
   if (edit) return editMessage(env, message.chat.id, message.message_id, text, extra);
   return sendMessage(env, message.chat.id, text, extra);
@@ -3210,7 +3236,7 @@ async function handleCommand(env, message) {
     const enabled = mode === "on";
     await setRuntimeSetting(env, "search_quota", enabled, message.from.id);
     return reply(enabled
-      ? `✅ Search limit ကို ဖွင့်ပြီးပါပြီ။ Bot DM မှာ ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်၊ Channel Direct Message မှာ group member မဟုတ်သူ ${NON_MEMBER_DAILY_SEARCH_LIMIT} ကြိမ်သာ ရှာနိုင်ပါမယ်။ Bookish Discussion Group member များက Channel Direct Message မှာ unlimited ရှာနိုင်ပါမယ်။`
+      ? `✅ Search limit ကို ဖွင့်ပြီးပါပြီ။ Bot DM မှာ ပုံမှန် user တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်၊ Channel Direct Message မှာ group member မဟုတ်သူ ${nonMemberDailySearchLimit(env)} ကြိမ်သာ ရှာနိုင်ပါမယ်။ Bookish Discussion Group member များက Channel Direct Message မှာ unlimited ရှာနိုင်ပါမယ်။`
       : "✅ Bot DM နှင့် Channel Direct Message search quota ကို ပိတ်ပြီးပါပြီ။ Search ကို အကန့်အသတ်မရှိ သုံးနိုင်ပါမယ်။");
   }
   if (command === "/aicheck") {
@@ -3786,6 +3812,16 @@ async function handleCallback(env, query) {
   const message = query.message;
   if (!message) return;
   rememberChat(env, message.chat).catch(() => {});
+  const quotaMatch = String(action || "").match(/^setting:quota:(\d+)$/);
+  if (quotaMatch) {
+    if (message.chat.type !== "private" || !(await isAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    const value = Number(quotaMatch[1]);
+    if (![1, 2, 5, 10, 20].includes(value)) return settingsMenu(env, message, true);
+    await setRuntimeSettingValue(env, "non_member_search_limit", value, query.from.id);
+    return settingsMenu(env, message, true);
+  }
   const settingMatch = String(action || "").match(/^setting:toggle:([a-z_]+)$/);
   if (settingMatch) {
     if (message.chat.type !== "private" || !(await isAdmin(env, query.from))) {
