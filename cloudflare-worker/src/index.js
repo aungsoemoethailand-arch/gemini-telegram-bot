@@ -30,6 +30,7 @@ const searchThrottle = new Map();
 const searchSessionCache = new Map();
 const runtimeSettingsCache = new Map();
 const runtimeSettingsValues = new Map();
+const channelMissingTextSetup = new Map();
 let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
 let bookRowsCache = null;
@@ -540,6 +541,13 @@ function nonMemberDailySearchLimit(env) {
   return [1, 2, 5, 10, 20].includes(configured) ? configured : NON_MEMBER_DAILY_SEARCH_LIMIT;
 }
 
+function channelMissingReplyText(env, name = "") {
+  const template = String(runtimeSettingsValues.get("channel_missing_reply") || "{name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။");
+  const safeTemplate = escapeHtml(template);
+  const safeName = name ? `<b>${escapeHtml(name)}</b>` : "";
+  return safeTemplate.replaceAll("{name}", safeName).trim();
+}
+
 async function setRuntimeSetting(env, key, enabled, userId) {
   await env.DB.prepare(
     "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
@@ -590,6 +598,7 @@ async function settingsMenu(env, message, edit = false) {
     text: `${value === selectedQuota ? "✅ " : ""}${value} ကြိမ်/နေ့`,
     callback_data: `setting:quota:${value}`,
   })));
+  rows.push([{ text: "✏️ Channel DM မရှိကြောင်းစာသား ပြောင်းရန်", callback_data: "setting:channel_missing_text" }]);
   const text = `<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်\n\n<b>👥 Non-member Daily Search Quota</b>\nလက်ရှိ: <b>${selectedQuota} ကြိမ်/နေ့</b>\nအပေါ်က ဂဏန်း button တွေထဲက ရွေးပြီး ပြောင်းနိုင်ပါတယ်။`;
   const extra = { reply_markup: { inline_keyboard: rows } };
   if (edit) return editMessage(env, message.chat.id, message.message_id, text, extra);
@@ -2573,7 +2582,7 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     if (fuzzy) return fuzzy;
     if (chatType === "channel_dm") {
       const englishHint = channelEnglishSearchHint(query, chatType);
-      return sendMessage(env, chatId, `${name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။${englishHint ? `\n\n${englishHint}` : ""}`, cleanup);
+      return sendMessage(env, chatId, `${channelMissingReplyText(env, query)}${englishHint ? `\n\n${englishHint}` : ""}`, cleanup);
     }
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}${name} — ${nextNoResult(chatId)}`, cleanup);
   }
@@ -3710,6 +3719,13 @@ async function handleMessage(env, message) {
   const caption = String(message.caption || "").trim();
   const hasMedia = channelDirectMessageHasMedia(message);
   const isGroup = !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message.chat?.type);
+  const pendingMissingText = message?.from?.id ? channelMissingTextSetup.get(String(message.from.id)) : null;
+  if (pendingMissingText && text && pendingMissingText.chatId === String(message.chat?.id)) {
+    channelMissingTextSetup.delete(String(message.from.id));
+    if (text.toLowerCase() === "/cancel") return sendMessage(env, message.chat.id, "Channel DM မရှိကြောင်းစာသား ပြောင်းတာကို ပယ်ဖျက်လိုက်ပါပြီ။", directMessageExtra(message));
+    await setRuntimeSettingValue(env, "channel_missing_reply", text.slice(0, 500), message.from.id);
+    return sendMessage(env, message.chat.id, "✅ Channel DM မရှိကြောင်းစာသားကို သိမ်းပြီးပါပြီ။ နောက်ထပ်မတွေ့သော စာအုပ်/စာရေးသူရှာဖွေမှုများမှာ အသစ်သတ်မှတ်ထားသောစာသားကို အသုံးပြုပါမယ်။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
+  }
   if (hasMedia) {
     let mediaBotMentioned = false;
     if (isGroup && caption && message.entities?.some((entity) => entity.type === "mention")) {
@@ -3816,6 +3832,14 @@ async function handleCallback(env, query) {
   const message = query.message;
   if (!message) return;
   rememberChat(env, message.chat).catch(() => {});
+  if (action === "setting:channel_missing_text") {
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    channelMissingTextSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
+    return sendMessage(env, message.chat.id, "✏️ Channel DM မှာ စာအုပ်/စာရေးသူ မရှိကြောင်း ပြချင်တဲ့ စာသားကို ပို့ပေးပါ။\n\nစာအုပ်နာမည်ထည့်လိုပါက <code>{name}</code> ကို အသုံးပြုပါ။\nဥပမာ — <code>{name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။</code>\n\nမပြောင်းတော့ပါက <code>/cancel</code> ပို့ပါ။");
+  }
   const quotaMatch = String(action || "").match(/^setting:quota:(\d+)$/);
   if (quotaMatch) {
     const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
@@ -3857,7 +3881,7 @@ async function handleCallback(env, query) {
     if (!parsed || parsed.kind !== "fuzzy") return editMessage(env, message.chat.id, message.message_id, "ဒီရှာဖွေမှု button သက်တမ်းကုန်သွားပါပြီရှင်။");
     if (choice === "no") {
       const noBookText = message.chat?.is_direct_messages
-        ? "ဒီစာအုပ်သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။"
+        ? channelMissingReplyText(env, parsed.query)
         : "ဟုတ်ကဲ့ပါရှင်။ စာအုပ်နာမည်ကို စာလုံးပေါင်းသေချာအောင် ပြန်ရေးပြီး ထပ်ရှာပေးပါနော်။";
       return editMessage(env, message.chat.id, message.message_id, noBookText);
     }
