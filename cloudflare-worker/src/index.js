@@ -3849,7 +3849,12 @@ async function handleCallback(env, query) {
     let parsed;
     try { parsed = JSON.parse(String(session.query || "")); } catch { parsed = null; }
     if (!parsed || parsed.kind !== "fuzzy") return editMessage(env, message.chat.id, message.message_id, "ဒီရှာဖွေမှု button သက်တမ်းကုန်သွားပါပြီရှင်။");
-    if (choice === "no") return editMessage(env, message.chat.id, message.message_id, "ဟုတ်ကဲ့ပါရှင်။ စာအုပ်နာမည်ကို စာလုံးပေါင်းသေချာအောင် ပြန်ရေးပြီး ထပ်ရှာပေးပါနော်။");
+    if (choice === "no") {
+      const noBookText = message.chat?.is_direct_messages
+        ? "ဒီစာအုပ်သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။"
+        : "ဟုတ်ကဲ့ပါရှင်။ စာအုပ်နာမည်ကို စာလုံးပေါင်းသေချာအောင် ပြန်ရေးပြီး ထပ်ရှာပေးပါနော်။";
+      return editMessage(env, message.chat.id, message.message_id, noBookText);
+    }
     const row = parsed.suggestions?.[Number(indexText)];
     if (!row) return editMessage(env, message.chat.id, message.message_id, "ဒီစာအုပ်ရွေးချယ်မှုကို မတွေ့တော့ပါဘူးရှင်။ ပြန်ရှာပေးပါနော်။");
     await editMessage(env, message.chat.id, message.message_id, `✅ <b>${escapeHtml(row.title || "စာအုပ်")}</b> ကို ရွေးထားပါတယ်ရှင်။`);
