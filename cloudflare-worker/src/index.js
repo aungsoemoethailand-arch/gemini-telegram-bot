@@ -3063,6 +3063,10 @@ async function moderateMember(env, message, command, args) {
 
 async function serviceEvent(env, message) {
   if (!message?.chat || !isGroupMessage(message)) return;
+  if (message.new_chat_members?.length) {
+    const blockedBot = await enforceAddedBotPolicy(env, message);
+    if (blockedBot) return;
+  }
   let action = "group_event";
   let details = "";
   if (message.new_chat_members?.length) { action = "member_joined"; details = message.new_chat_members.map((u) => u.username ? `@${u.username}` : String(u.id)).join(", "); }
@@ -3079,6 +3083,65 @@ async function serviceEvent(env, message) {
   await auditAction(env, { ...message, from: message.from || message.left_chat_member || null }, action, null, details);
   if (message.new_chat_members?.length) await sendMembershipGreetings(env, message, "welcome");
   if (message.left_chat_member) await sendMembershipGreetings(env, message, "goodbye");
+}
+
+async function rememberGroupBot(env, message, bot) {
+  await env.DB.prepare(`INSERT INTO group_bots(group_chat_id,bot_id,username,first_name,added_by,added_at,last_seen,status)
+    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(group_chat_id,bot_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,added_by=excluded.added_by,last_seen=excluded.last_seen,status='active'`)
+    .bind(message.chat.id, bot.id, bot.username || "", bot.first_name || "", message.from?.id ? String(message.from.id) : "", Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), "active").run();
+}
+
+async function enforceAddedBotPolicy(env, message) {
+  const bots = (message.new_chat_members || []).filter((member) => member?.is_bot && member.id);
+  if (!bots.length) return false;
+  for (const bot of bots) await rememberGroupBot(env, message, bot);
+  if (await isAuthorizedGroupAdmin(env, message)) return false;
+  const addedBy = message.from?.id;
+  if (!addedBy) return false;
+  const now = Math.floor(Date.now() / 1000);
+  const botNames = [];
+  for (const bot of bots) {
+    botNames.push(bot.username ? `@${bot.username}` : (bot.first_name || String(bot.id)));
+    try {
+      await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: bot.id, revoke_messages: true });
+      await env.DB.prepare("UPDATE group_bots SET status='removed',last_seen=? WHERE group_chat_id=? AND bot_id=?").bind(now, message.chat.id, bot.id).run();
+    } catch (error) { console.log("Unauthorized bot removal failed", error?.message || "unknown error"); }
+  }
+  await env.DB.prepare("INSERT INTO bot_add_violations(group_chat_id,user_id,count,last_violation) VALUES(?,?,1,?) ON CONFLICT(group_chat_id,user_id) DO UPDATE SET count=count+1,last_violation=excluded.last_violation")
+    .bind(message.chat.id, addedBy, now).run();
+  const violation = await env.DB.prepare("SELECT count FROM bot_add_violations WHERE group_chat_id=? AND user_id=?").bind(message.chat.id, addedBy).first();
+  const count = Number(violation?.count || 1);
+  const mention = userMention(message.from);
+  if (count >= 2) {
+    try {
+      await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: addedBy, revoke_messages: true });
+      await sendMessage(env, message.chat.id, `${mention} ခွင့်မပြုထားတဲ့ bot ကို ${count} ကြိမ် ထည့်ထားသဖြင့် Group မှ ban လုပ်လိုက်ပါပြီ။\nထည့်လာသော bot: ${escapeHtml(botNames.join(", "))}`);
+    } catch (error) { console.log("Bot adder ban failed", error?.message || "unknown error"); }
+  } else {
+    try {
+      await telegram(env, "restrictChatMember", { chat_id: message.chat.id, user_id: addedBy, use_independent_chat_permissions: true, permissions: { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true, can_change_info: false, can_invite_users: false, can_pin_messages: false } });
+    } catch (error) { console.log("Bot adder invite restriction failed", error?.message || "unknown error"); }
+    await sendMessage(env, message.chat.id, `${mention} ခွင့်မပြုထားတဲ့ bot (${escapeHtml(botNames.join(", "))}) ကို Group ထဲ ထည့်ထားသောကြောင့် bot ကို ဖယ်ရှားပြီး member ထည့်ခွင့်ကို ပိတ်လိုက်ပါပြီ။\nသတိပေးချက်: <b>${count}/2</b>\nနောက်တစ်ကြိမ် ထပ်မံချိုးဖောက်ပါက Group မှ ban လုပ်ပါမယ်။`);
+  }
+  return true;
+}
+
+async function checkGroupBots(env, message, reply) {
+  if (!isGroupMessage(message)) return reply("ဒီ command ကို group ထဲမှာပဲ သုံးနိုင်ပါတယ်။");
+  if (!(await isAuthorizedGroupAdmin(env, message))) return reply("ဒီ command ကို group admin သို့မဟုတ် bot admin ပဲ သုံးနိုင်ပါတယ်။");
+  const rows = await env.DB.prepare("SELECT bot_id,username,first_name,added_by,status,last_seen FROM group_bots WHERE group_chat_id=? ORDER BY last_seen DESC LIMIT 50").bind(message.chat.id).all();
+  const bots = [];
+  for (const row of rows.results || []) {
+    let status = row.status || "unknown";
+    try {
+      const current = (await telegram(env, "getChatMember", { chat_id: message.chat.id, user_id: row.bot_id })).result?.status;
+      status = current || status;
+      await env.DB.prepare("UPDATE group_bots SET status=?,last_seen=? WHERE group_chat_id=? AND bot_id=?").bind(status, Math.floor(Date.now() / 1000), message.chat.id, row.bot_id).run();
+    } catch {}
+    if (["member", "administrator", "creator"].includes(status)) bots.push({ ...row, status });
+  }
+  if (!bots.length) return reply("🤖 ဒီ Group ထဲမှာ စစ်ဆေးတွေ့ရှိထားတဲ့ bot မရှိပါ။ Telegram က အရင်ကထည့်ထားပြီး update မရခဲ့တဲ့ bot များကို ဒီ command က မသိနိုင်ပါ။");
+  return reply(`<b>🤖 Group ထဲရှိ Bot စာရင်း (${bots.length})</b>\n\n${bots.map((bot, index) => `${index + 1}. ${bot.username ? `@${escapeHtml(bot.username)}` : escapeHtml(bot.first_name || "Bot")}\n🆔 <code>${escapeHtml(bot.bot_id)}</code>\nအခြေအနေ: <b>${escapeHtml(bot.status)}</b>`).join("\n\n")}`);
 }
 
 const WELCOME_TEXTS = [
@@ -3268,6 +3331,7 @@ async function handleCommand(env, message) {
     if (!allowedChat || !(await isBotAdmin(env, message.from))) return reply("ဒီ Settings ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
     return settingsMenu(env, message);
   }
+  if (command === "/check" && String(args[0] || "").toLowerCase() === "bot") return checkGroupBots(env, message, reply);
   if (["/on", "/morningon", "/morningoff"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ Settings command တွေကို Bot owner က private DM မှာပဲ သုံးနိုင်ပါတယ်။");
     await setRuntimeSetting(env, "morning", command !== "/morningoff", message.from.id);
@@ -3389,6 +3453,7 @@ Admin command များကို target member message ကို reply လု
 <code>/clearrules</code> — စည်းကမ်းဖျက်ရန်
 <code>/report</code> — message ကို report လုပ်ရန်
 <code>/purge</code> — reply လုပ်ထားသော message များဖျက်ရန်
+<code>/check bot</code> — ဒီ Group ထဲရှိ bot စာရင်းကို စစ်ရန် (group admin/bot admin)
 <code>/ban</code>, <code>/unban</code>, <code>/kick</code>, <code>/remove</code>
 <code>/mute</code>, <code>/unmute</code>, <code>/warn</code>, <code>/unwarn</code>
 
@@ -3737,6 +3802,7 @@ async function protectChannelDirectMessage(env, message) {
 
 const KNOWN_BOT_COMMANDS = new Set([
   "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
+  "/check",
   "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/teach", "/teachlist", "/teachdel", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
   "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
