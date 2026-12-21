@@ -3883,7 +3883,7 @@ async function handleMessage(env, message) {
   const caption = String(message.caption || "").trim();
   const hasMedia = channelDirectMessageHasMedia(message);
   const isGroup = !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message.chat?.type);
-  if (isGroup) recordGroupMemberActivity(env, message).catch((error) => console.log("Member activity background task failed", error?.message || "unknown error"));
+  if (isGroup) await recordGroupMemberActivity(env, message);
   const pendingMissingText = message?.from?.id ? channelMissingTextSetup.get(String(message.from.id)) : null;
   if (pendingMissingText && text && pendingMissingText.chatId === String(message.chat?.id)) {
     channelMissingTextSetup.delete(String(message.from.id));
