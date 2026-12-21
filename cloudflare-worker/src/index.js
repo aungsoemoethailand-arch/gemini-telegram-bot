@@ -557,11 +557,11 @@ function normalizeSpamWord(value) {
 
 function memberActivityTag(count) {
   const messages = Number(count || 0);
-  if (messages >= 1000) return "🏆 Top Fan";
-  if (messages >= 500) return "🥇 Gold Member";
-  if (messages >= 200) return "🥈 Silver Member";
-  if (messages >= 50) return "🔥 Active Member";
-  if (messages >= 10) return "💬 Regular Member";
+  if (messages >= 1000) return "Top Fan";
+  if (messages >= 500) return "Gold Member";
+  if (messages >= 200) return "Silver Member";
+  if (messages >= 50) return "Active Member";
+  if (messages >= 10) return "Regular Member";
   return "";
 }
 
