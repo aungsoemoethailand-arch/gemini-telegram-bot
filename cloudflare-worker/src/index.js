@@ -550,10 +550,14 @@ function channelMissingReplyText(env, name = "") {
   return safeTemplate.replaceAll("{name}", safeName).trim();
 }
 
+function normalizeSpamWord(value) {
+  return normalizeMyanmarInput(value).toLowerCase().replace(/[\s\-–—_.,၊။:;!?()[\]{}"'`/\\|+*=<>၊။၊]+/gu, "");
+}
+
 function configuredSpamWords(env) {
   const raw = String(runtimeSettingsValues.get("group_spam_words") || "");
   return raw.split(",").map((word) => word.trim()).filter((word) => word.length >= 2)
-    .map((word) => ({ display: word, normalized: normalize(word) }))
+    .map((word) => ({ display: word, normalized: normalizeSpamWord(word) }))
     .filter((word) => word.normalized.length >= 2);
 }
 
@@ -2981,7 +2985,7 @@ function foreignScriptMatch(text) {
 }
 
 function spamWordMatch(env, text) {
-  const normalizedText = normalize(text);
+  const normalizedText = normalizeSpamWord(text);
   if (!normalizedText) return null;
   return configuredSpamWords(env).find((word) => normalizedText.includes(word.normalized)) || null;
 }
@@ -3845,7 +3849,7 @@ async function handleMessage(env, message) {
     if (text.toLowerCase() === "/cancel") return sendMessage(env, message.chat.id, "Spam Words ပြောင်းခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
     const words = text.toLowerCase() === "clear"
       ? []
-      : [...configuredSpamWords(env).map((word) => word.display), ...parseSpamWordInput(text)].filter((word, index, all) => all.findIndex((item) => normalize(item) === normalize(word)) === index).slice(0, 200);
+      : [...configuredSpamWords(env).map((word) => word.display), ...parseSpamWordInput(text)].filter((word, index, all) => all.findIndex((item) => normalizeSpamWord(item) === normalizeSpamWord(word)) === index).slice(0, 200);
     await setRuntimeSettingValue(env, "group_spam_words", words.join(", "), message.from.id);
     return sendMessage(env, message.chat.id, words.length ? `✅ Group Spam Words စုစုပေါင်း ${words.length} ခုကို သိမ်းပြီးပါပြီ။ အသစ်ထည့်လိုက်သော စကားလုံးများနှင့် အဟောင်းများကို အတူတကွ အသုံးပြုပါမယ်။` : "✅ Group Spam Words စာရင်းကို ရှင်းပြီးပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
   }
