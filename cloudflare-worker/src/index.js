@@ -556,6 +556,10 @@ function configuredSpamWords(env) {
     .filter((word) => word.normalized.length >= 2);
 }
 
+function parseSpamWordInput(value) {
+  return String(value || "").split(/[,၊;\n]+/u).map((word) => word.trim()).filter((word) => word.length >= 2 && word.length <= 100);
+}
+
 async function setRuntimeSetting(env, key, enabled, userId) {
   await env.DB.prepare(
     "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
@@ -3837,9 +3841,11 @@ async function handleMessage(env, message) {
   if (pendingSpamWords && text && pendingSpamWords.chatId === String(message.chat?.id)) {
     spamWordsSetup.delete(String(message.from.id));
     if (text.toLowerCase() === "/cancel") return sendMessage(env, message.chat.id, "Spam Words ပြောင်းခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
-    const words = text.toLowerCase() === "clear" ? [] : text.split(",").map((word) => word.trim()).filter((word) => word.length >= 2 && word.length <= 100).slice(0, 100);
+    const words = text.toLowerCase() === "clear"
+      ? []
+      : [...configuredSpamWords(env).map((word) => word.display), ...parseSpamWordInput(text)].filter((word, index, all) => all.findIndex((item) => normalize(item) === normalize(word)) === index).slice(0, 200);
     await setRuntimeSettingValue(env, "group_spam_words", words.join(", "), message.from.id);
-    return sendMessage(env, message.chat.id, words.length ? `✅ Group Spam Words ${words.length} ခုကို သိမ်းပြီးပါပြီ။ အဆိုပါစကားလုံးပါတဲ့ Group message ကို ဖျက်ပြီး ၃ ကြိမ်ပြည့်ရင် auto kick လုပ်ပါမယ်။` : "✅ Group Spam Words စာရင်းကို ရှင်းပြီးပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
+    return sendMessage(env, message.chat.id, words.length ? `✅ Group Spam Words စုစုပေါင်း ${words.length} ခုကို သိမ်းပြီးပါပြီ။ အသစ်ထည့်လိုက်သော စကားလုံးများနှင့် အဟောင်းများကို အတူတကွ အသုံးပြုပါမယ်။` : "✅ Group Spam Words စာရင်းကို ရှင်းပြီးပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
   }
   if (hasMedia) {
     let mediaBotMentioned = false;
