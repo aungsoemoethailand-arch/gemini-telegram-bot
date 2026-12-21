@@ -31,6 +31,7 @@ const searchSessionCache = new Map();
 const runtimeSettingsCache = new Map();
 const runtimeSettingsValues = new Map();
 const channelMissingTextSetup = new Map();
+const spamWordsSetup = new Map();
 let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
 let bookRowsCache = null;
@@ -548,6 +549,13 @@ function channelMissingReplyText(env, name = "") {
   return safeTemplate.replaceAll("{name}", safeName).trim();
 }
 
+function configuredSpamWords(env) {
+  const raw = String(runtimeSettingsValues.get("group_spam_words") || "");
+  return raw.split(",").map((word) => word.trim()).filter((word) => word.length >= 2)
+    .map((word) => ({ display: word, normalized: normalize(word) }))
+    .filter((word) => word.normalized.length >= 2);
+}
+
 async function setRuntimeSetting(env, key, enabled, userId) {
   await env.DB.prepare(
     "INSERT INTO bot_settings(setting_key,setting_value,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
@@ -599,6 +607,8 @@ async function settingsMenu(env, message, edit = false) {
     callback_data: `setting:quota:${value}`,
   })));
   rows.push([{ text: "✏️ Channel DM မရှိကြောင်းစာသား ပြောင်းရန်", callback_data: "setting:channel_missing_text" }]);
+  const spamWords = configuredSpamWords(env);
+  rows.push([{ text: `🚫 Spam Words (${spamWords.length}) ထည့်/ပြင်ရန်`, callback_data: "setting:spam_words" }]);
   const text = `<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်\n\n<b>👥 Non-member Daily Search Quota</b>\nလက်ရှိ: <b>${selectedQuota} ကြိမ်/နေ့</b>\nအပေါ်က ဂဏန်း button တွေထဲက ရွေးပြီး ပြောင်းနိုင်ပါတယ်။`;
   const extra = { reply_markup: { inline_keyboard: rows } };
   if (edit) return editMessage(env, message.chat.id, message.message_id, text, extra);
@@ -2965,6 +2975,37 @@ function foreignScriptMatch(text) {
   return null;
 }
 
+function spamWordMatch(env, text) {
+  const normalizedText = normalize(text);
+  if (!normalizedText) return null;
+  return configuredSpamWords(env).find((word) => normalizedText.includes(word.normalized)) || null;
+}
+
+async function enforceSpamWordPolicy(env, message) {
+  if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot || message.sender_chat?.id) return false;
+  if (await isAuthorizedGroupAdmin(env, message)) return false;
+  const match = spamWordMatch(env, `${message.text || ""}\n${message.caption || ""}`);
+  if (!match) return false;
+  try { await telegram(env, "deleteMessage", { chat_id: message.chat.id, message_id: message.message_id }); } catch (error) { console.log("Spam word message delete skipped", error?.message || "unknown error"); }
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare("INSERT INTO spam_word_violations(group_chat_id,user_id,count,last_violation) VALUES(?,?,1,?) ON CONFLICT(group_chat_id,user_id) DO UPDATE SET count=count+1,last_violation=excluded.last_violation")
+    .bind(message.chat.id, message.from.id, now).run();
+  const violation = await env.DB.prepare("SELECT count FROM spam_word_violations WHERE group_chat_id=? AND user_id=?").bind(message.chat.id, message.from.id).first();
+  const count = Number(violation?.count || 1);
+  const mention = userMention(message.from);
+  const word = escapeHtml(match.display);
+  if (count >= 3) {
+    try {
+      await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: message.from.id, revoke_messages: true });
+      await telegram(env, "unbanChatMember", { chat_id: message.chat.id, user_id: message.from.id, only_if_banned: true });
+      await sendMessage(env, message.chat.id, `${mention} စည်းကမ်းမသင့်တော်သော စကားလုံး (<b>${word}</b>) ကို ၃ ကြိမ် အသုံးပြုထားသဖြင့် Group မှ auto kick လုပ်လိုက်ပါပြီ။`);
+    } catch (error) { console.log("Spam word auto-kick failed", error?.message || "unknown error"); }
+  } else {
+    await sendMessage(env, message.chat.id, `${mention} စည်းကမ်းမသင့်တော်သော စကားလုံး (<b>${word}</b>) ပါဝင်သည့် message ဖြစ်သောကြောင့် ဖျက်လိုက်ပါပြီ။ သတိပေးချက်: <b>${count}/3</b>`);
+  }
+  return true;
+}
+
 async function autoBanForeignScriptMessage(env, message) {
   if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot) return false;
   if (message.sender_chat?.id) return false;
@@ -3726,6 +3767,14 @@ async function handleMessage(env, message) {
     await setRuntimeSettingValue(env, "channel_missing_reply", text.slice(0, 500), message.from.id);
     return sendMessage(env, message.chat.id, "✅ Channel DM မရှိကြောင်းစာသားကို သိမ်းပြီးပါပြီ။ နောက်ထပ်မတွေ့သော စာအုပ်/စာရေးသူရှာဖွေမှုများမှာ အသစ်သတ်မှတ်ထားသောစာသားကို အသုံးပြုပါမယ်။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
   }
+  const pendingSpamWords = message?.from?.id ? spamWordsSetup.get(String(message.from.id)) : null;
+  if (pendingSpamWords && text && pendingSpamWords.chatId === String(message.chat?.id)) {
+    spamWordsSetup.delete(String(message.from.id));
+    if (text.toLowerCase() === "/cancel") return sendMessage(env, message.chat.id, "Spam Words ပြောင်းခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
+    const words = text.toLowerCase() === "clear" ? [] : text.split(",").map((word) => word.trim()).filter((word) => word.length >= 2 && word.length <= 100).slice(0, 100);
+    await setRuntimeSettingValue(env, "group_spam_words", words.join(", "), message.from.id);
+    return sendMessage(env, message.chat.id, words.length ? `✅ Group Spam Words ${words.length} ခုကို သိမ်းပြီးပါပြီ။ အဆိုပါစကားလုံးပါတဲ့ Group message ကို ဖျက်ပြီး ၃ ကြိမ်ပြည့်ရင် auto kick လုပ်ပါမယ်။` : "✅ Group Spam Words စာရင်းကို ရှင်းပြီးပါပြီ။", { ...directMessageExtra(message), ...(isGroup ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {}) });
+  }
   if (hasMedia) {
     let mediaBotMentioned = false;
     if (isGroup && caption && message.entities?.some((entity) => entity.type === "mention")) {
@@ -3742,6 +3791,7 @@ async function handleMessage(env, message) {
     return;
   }
   if (!text) return;
+  if (isGroup && await enforceSpamWordPolicy(env, message)) return;
   const slashAiQuery = isGroup && text.startsWith("/") && !isKnownBotCommand(text);
   if (message?.chat?.is_direct_messages) {
     console.log("Channel direct message received", JSON.stringify({ chatId: message.chat.id, topicId: message.direct_messages_topic_id ?? message.direct_messages_topic?.topic_id ?? message.message_thread_id, text: text.slice(0, 120) }));
@@ -3832,6 +3882,15 @@ async function handleCallback(env, query) {
   const message = query.message;
   if (!message) return;
   rememberChat(env, message.chat).catch(() => {});
+  if (action === "setting:spam_words") {
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    spamWordsSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
+    const current = configuredSpamWords(env).map((word) => word.display).join(", ");
+    return sendMessage(env, message.chat.id, `🚫 Group Spam Words ကို comma (,) ခြားပြီး ပို့ပါ။\n\nလက်ရှိစာရင်း: <code>${escapeHtml(current || "မရှိသေးပါ")}</code>\n\nဥပမာ — <code>မသင့်တော်သောစကား, spam word</code>\nစာရင်းဖျက်ရန် <code>clear</code> သို့မဟုတ် မပြောင်းတော့ပါက <code>/cancel</code> ပို့ပါ။`);
+  }
   if (action === "setting:channel_missing_text") {
     const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
     if (!allowedChat || !(await isBotAdmin(env, query.from))) {
