@@ -519,6 +519,7 @@ const BOT_SETTING_DEFS = [
   ["secretary", "🧑‍💼 Secretary Mode", "SECRETARY_MODE_ENABLED"],
   ["autodelete", "🧹 Auto Delete", "AUTO_DELETE_ENABLED"],
   ["member_search_unlimited", "👥 Group Member Unlimited Search", "MEMBER_SEARCH_UNLIMITED"],
+  ["spam_filter", "🚫 Group Spam Word Moderation", "GROUP_SPAM_FILTER_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -2987,6 +2988,7 @@ function spamWordMatch(env, text) {
 
 async function enforceSpamWordPolicy(env, message) {
   if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot || message.sender_chat?.id) return false;
+  if (!runtimeSetting(env, "spam_filter", true)) return false;
   if (await isAuthorizedGroupAdmin(env, message)) return false;
   const match = spamWordMatch(env, `${message.text || ""}\n${message.caption || ""}`);
   if (!match) return false;
