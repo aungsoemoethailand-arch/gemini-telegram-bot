@@ -2988,7 +2988,7 @@ function spamWordMatch(env, text) {
 
 async function enforceSpamWordPolicy(env, message) {
   if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot || message.sender_chat?.id) return false;
-  if (!runtimeSetting(env, "spam_filter", true)) return false;
+  if (!runtimeSetting(env, "spam_filter", false)) return false;
   if (await isAuthorizedGroupAdmin(env, message)) return false;
   const match = spamWordMatch(env, `${message.text || ""}\n${message.caption || ""}`);
   if (!match) return false;
@@ -3994,7 +3994,9 @@ async function handleCallback(env, query) {
     if (!definition) return settingsMenu(env, message, true);
     await refreshRuntimeSettings(env);
     const current = runtimeSetting(env, definition[0], settingDefault(env, definition[2]));
-    await setRuntimeSetting(env, definition[0], !current, query.from.id);
+    const next = !current;
+    await setRuntimeSetting(env, definition[0], next, query.from.id);
+    if (definition[0] === "spam_filter" && next) await env.DB.prepare("DELETE FROM spam_word_violations").run();
     return settingsMenu(env, message, true);
   }
   if (action === "help_search") return sendMessage(env, message.chat.id, "သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
