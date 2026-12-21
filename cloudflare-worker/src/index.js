@@ -520,6 +520,7 @@ const BOT_SETTING_DEFS = [
   ["autodelete", "🧹 Auto Delete", "AUTO_DELETE_ENABLED"],
   ["member_search_unlimited", "👥 Group Member Unlimited Search", "MEMBER_SEARCH_UNLIMITED"],
   ["spam_filter", "🚫 Group Spam Word Moderation", "GROUP_SPAM_FILTER_ENABLED"],
+  ["member_tags", "🏷️ Automatic Member Tags", "MEMBER_TAGS_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -552,6 +553,52 @@ function channelMissingReplyText(env, name = "") {
 
 function normalizeSpamWord(value) {
   return normalizeMyanmarInput(value).toLowerCase().replace(/[\s\-–—_.,၊။:;!?()[\]{}"'`/\\|+*=<>၊။၊]+/gu, "");
+}
+
+function memberActivityTag(count) {
+  const messages = Number(count || 0);
+  if (messages >= 1000) return "🏆 Top Fan";
+  if (messages >= 500) return "🥇 Gold Member";
+  if (messages >= 200) return "🥈 Silver Member";
+  if (messages >= 50) return "🔥 Active Member";
+  if (messages >= 10) return "💬 Regular Member";
+  return "";
+}
+
+async function recordGroupMemberActivity(env, message) {
+  if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot || message.sender_chat?.id) return;
+  if (!runtimeSetting(env, "member_tags", env.MEMBER_TAGS_ENABLED !== "false" && env.MEMBER_TAGS_ENABLED !== "0")) return;
+  const hasContent = Boolean(message.text || message.caption || channelDirectMessageHasMedia(message));
+  if (!hasContent || String(message.text || "").trim().startsWith("/")) return;
+  const chatId = String(message.chat.id);
+  const userId = String(message.from.id);
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const result = await env.DB.prepare(`
+      INSERT INTO group_member_activity(group_chat_id,user_id,username,first_name,last_name,message_count,last_message_at,current_tag)
+      VALUES(?,?,?,?,?,1,?,?)
+      ON CONFLICT(group_chat_id,user_id) DO UPDATE SET
+        username=excluded.username,
+        first_name=excluded.first_name,
+        last_name=excluded.last_name,
+        message_count=group_member_activity.message_count+1,
+        last_message_at=excluded.last_message_at
+      RETURNING message_count,current_tag
+    `).bind(chatId, userId, message.from.username || "", message.from.first_name || "", message.from.last_name || "", now, "").first();
+    const count = Number(result?.message_count || 1);
+    const previousTag = String(result?.current_tag || "");
+    const nextTag = memberActivityTag(count);
+    if (nextTag !== previousTag) {
+      try {
+        await telegram(env, "setChatMemberTag", { chat_id: chatId, user_id: userId, tag: nextTag });
+        await env.DB.prepare("UPDATE group_member_activity SET current_tag=? WHERE group_chat_id=? AND user_id=?").bind(nextTag, chatId, userId).run();
+      } catch (error) {
+        console.log("Member tag update skipped", error?.message || "unknown error");
+      }
+    }
+  } catch (error) {
+    console.log("Member activity record skipped", error?.message || "unknown error");
+  }
 }
 
 function configuredSpamWords(env) {
@@ -3836,6 +3883,7 @@ async function handleMessage(env, message) {
   const caption = String(message.caption || "").trim();
   const hasMedia = channelDirectMessageHasMedia(message);
   const isGroup = !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message.chat?.type);
+  if (isGroup) recordGroupMemberActivity(env, message).catch((error) => console.log("Member activity background task failed", error?.message || "unknown error"));
   const pendingMissingText = message?.from?.id ? channelMissingTextSetup.get(String(message.from.id)) : null;
   if (pendingMissingText && text && pendingMissingText.chatId === String(message.chat?.id)) {
     channelMissingTextSetup.delete(String(message.from.id));
