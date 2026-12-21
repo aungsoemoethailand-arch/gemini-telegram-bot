@@ -32,6 +32,7 @@ const runtimeSettingsCache = new Map();
 const runtimeSettingsValues = new Map();
 const channelMissingTextSetup = new Map();
 const spamWordsSetup = new Map();
+const memberActivityBuffer = new Map();
 let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
 let bookRowsCache = null;
@@ -573,18 +574,31 @@ async function recordGroupMemberActivity(env, message) {
   const chatId = String(message.chat.id);
   const userId = String(message.from.id);
   const now = Math.floor(Date.now() / 1000);
+  const bufferKey = `${chatId}:${userId}`;
+  const buffered = memberActivityBuffer.get(bufferKey) || { pending: 0, lastFlushAt: 0 };
+  buffered.pending += 1;
+  const shouldFlush = buffered.pending >= 5 || !buffered.lastFlushAt || (Date.now() - buffered.lastFlushAt >= 30000);
+  if (!shouldFlush) {
+    memberActivityBuffer.set(bufferKey, buffered);
+    return;
+  }
+  const increment = buffered.pending;
+  buffered.pending = 0;
+  buffered.lastFlushAt = Date.now();
+  memberActivityBuffer.set(bufferKey, buffered);
+  if (memberActivityBuffer.size > 10000) memberActivityBuffer.delete(memberActivityBuffer.keys().next().value);
   try {
     const result = await env.DB.prepare(`
       INSERT INTO group_member_activity(group_chat_id,user_id,username,first_name,last_name,message_count,last_message_at,current_tag)
-      VALUES(?,?,?,?,?,1,?,?)
+      VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(group_chat_id,user_id) DO UPDATE SET
         username=excluded.username,
         first_name=excluded.first_name,
         last_name=excluded.last_name,
-        message_count=group_member_activity.message_count+1,
+        message_count=group_member_activity.message_count+excluded.message_count,
         last_message_at=excluded.last_message_at
       RETURNING message_count,current_tag
-    `).bind(chatId, userId, message.from.username || "", message.from.first_name || "", message.from.last_name || "", now, "").first();
+    `).bind(chatId, userId, message.from.username || "", message.from.first_name || "", message.from.last_name || "", increment, now, "").first();
     const count = Number(result?.message_count || 1);
     const previousTag = String(result?.current_tag || "");
     const nextTag = memberActivityTag(count);
@@ -597,6 +611,10 @@ async function recordGroupMemberActivity(env, message) {
       }
     }
   } catch (error) {
+    const retry = memberActivityBuffer.get(bufferKey) || { pending: 0, lastFlushAt: 0 };
+    retry.pending += increment;
+    retry.lastFlushAt = 0;
+    memberActivityBuffer.set(bufferKey, retry);
     console.log("Member activity record skipped", error?.message || "unknown error");
   }
 }
