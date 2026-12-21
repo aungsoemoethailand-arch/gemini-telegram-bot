@@ -566,6 +566,17 @@ function memberActivityTag(count) {
   return "";
 }
 
+function memberLevelCongratulations(tag) {
+  const messages = {
+    "Regular Member": "🎉 Congratulations ပါ။ Group ထဲမှာ တက်တက်ကြွကြွ ပါဝင်ပြောဆိုပေးလို့ Regular Member အဆင့်ကို ရောက်ရှိသွားပါပြီ။",
+    "Active Member": "🎉 Congratulations ပါ။ Group ထဲမှာ အမြဲတက်ကြွစွာ ပါဝင်ပေးလို့ Active Member အဆင့်ကို ရောက်ရှိသွားပါပြီ။",
+    "Silver Member": "👏 Congratulations ပါ။ သင့်ရဲ့ တက်ကြွတဲ့ ပါဝင်မှုကြောင့် Silver Member အဆင့်ကို ရောက်ရှိသွားပါပြီ။",
+    "Gold Member": "🏅 Congratulations ပါ။ Group ရဲ့ အရေးပါတဲ့ စာပေမိတ်ဆွေတစ်ဦးအဖြစ် Gold Member အဆင့်ကို ရောက်ရှိသွားပါပြီ။",
+    "Top Fan": "🏆 Congratulations ပါ။ Group ထဲမှာ အများဆုံးတက်ကြွစွာ ပါဝင်သူများထဲက Top Fan အဆင့်ကို ရောက်ရှိသွားပါပြီ။",
+  };
+  return messages[tag] || "";
+}
+
 async function recordGroupMemberActivity(env, message) {
   if (!isGroupMessage(message) || !message?.from?.id || message.from.is_bot || message.sender_chat?.id) return;
   if (!runtimeSetting(env, "member_tags", env.MEMBER_TAGS_ENABLED !== "false" && env.MEMBER_TAGS_ENABLED !== "0")) return;
@@ -603,11 +614,23 @@ async function recordGroupMemberActivity(env, message) {
     const previousTag = String(result?.current_tag || "");
     const nextTag = memberActivityTag(count);
     if (nextTag !== previousTag) {
+      let tagUpdated = false;
       try {
         await telegram(env, "setChatMemberTag", { chat_id: chatId, user_id: userId, tag: nextTag });
         await env.DB.prepare("UPDATE group_member_activity SET current_tag=? WHERE group_chat_id=? AND user_id=?").bind(nextTag, chatId, userId).run();
+        tagUpdated = true;
       } catch (error) {
         console.log("Member tag update skipped", error?.message || "unknown error");
+      }
+      if (tagUpdated && nextTag) {
+        const congratulations = memberLevelCongratulations(nextTag);
+        if (congratulations) {
+          try {
+            await sendMessage(env, chatId, `${userMention(message.from)} ${congratulations}\n🏷️ Member Tag: <b>${escapeHtml(nextTag)}</b>`, { __deleteAfterSeconds: 30 });
+          } catch (error) {
+            console.log("Member level notification skipped", error?.message || "unknown error");
+          }
+        }
       }
     }
   } catch (error) {
