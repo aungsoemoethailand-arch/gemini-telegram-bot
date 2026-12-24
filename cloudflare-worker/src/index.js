@@ -1423,7 +1423,47 @@ async function sendBusinessBookResults(env, message, query, rows) {
   return sendBusinessMessage(env, message, lines.join("\n"), { reply_markup: { inline_keyboard: buttons } });
 }
 
-async function openAiSecretaryReply(env, text, catalogContext = "") {
+async function loadSecretaryContext(env, message) {
+  const connectionId = String(message?.business_connection_id || "");
+  const chatId = String(message?.chat?.id || "");
+  if (!connectionId || !chatId) return [];
+  try {
+    const row = await env.DB.prepare(
+      "SELECT messages_json,updated_at FROM secretary_conversation_context WHERE connection_id=? AND chat_id=?"
+    ).bind(connectionId, chatId).first();
+    if (!row || Math.floor(Date.now() / 1000) - Number(row.updated_at || 0) > 86400) return [];
+    const messages = JSON.parse(String(row.messages_json || "[]"));
+    if (!Array.isArray(messages)) return [];
+    return messages.filter((item) => ["user", "assistant"].includes(item?.role) && typeof item?.content === "string")
+      .slice(-12).map((item) => ({ role: item.role, content: item.content.slice(0, 2500) }));
+  } catch (error) {
+    console.log("Secretary context load skipped", error?.message || "unknown error");
+    return [];
+  }
+}
+
+async function saveSecretaryContext(env, message, messages) {
+  const connectionId = String(message?.business_connection_id || "");
+  const chatId = String(message?.chat?.id || "");
+  if (!connectionId || !chatId) return;
+  const compact = messages.filter((item) => ["user", "assistant"].includes(item?.role) && typeof item?.content === "string")
+    .slice(-12).map((item) => ({ role: item.role, content: item.content.slice(0, 2500) }));
+  await env.DB.prepare(
+    `INSERT INTO secretary_conversation_context(connection_id,chat_id,messages_json,updated_at)
+     VALUES(?,?,?,?)
+     ON CONFLICT(connection_id,chat_id) DO UPDATE SET messages_json=excluded.messages_json,updated_at=excluded.updated_at`
+  ).bind(connectionId, chatId, JSON.stringify(compact), Math.floor(Date.now() / 1000)).run();
+}
+
+function secretaryConversationMessages(systemPrompt, text, history = [], catalogContext = "") {
+  return [
+    { role: "system", content: systemPrompt },
+    ...history,
+    { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${String(text).slice(0, 4000)}` },
+  ];
+}
+
+async function openAiSecretaryReply(env, text, catalogContext = "", history = []) {
   if (!env.OPENAI_API_KEY) return "";
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
@@ -1436,10 +1476,12 @@ async function openAiSecretaryReply(env, text, catalogContext = "") {
         model: env.OPENAI_MODEL || "gpt-4o-mini",
         temperature: 0.35,
         max_tokens: 500,
-        messages: [
-          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
-          { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${String(text).slice(0, 4000)}` },
-        ],
+        messages: secretaryConversationMessages(
+          "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Maintain continuity with the conversation history. Do not invent facts, prices, promises, or personal information. Return only the reply text.",
+          text,
+          history,
+          catalogContext,
+        ),
       }),
     });
     if (!response.ok) return "";
@@ -1464,7 +1506,7 @@ function groqApiKeys(env) {
   }
   return [...new Set(keys.map((key) => String(key || "").trim()).filter(Boolean))];
 }
-async function groqSecretaryReply(env, text, catalogContext = "") {
+async function groqSecretaryReply(env, text, catalogContext = "", history = []) {
   const keys = groqApiKeys(env);
   if (!keys.length) return "";
   for (const key of keys) {
@@ -1479,10 +1521,12 @@ async function groqSecretaryReply(env, text, catalogContext = "") {
           model: env.GROQ_MODEL || "qwen/qwen3.8-27b",
           temperature: 0.35,
           max_tokens: 500,
-          messages: [
-            { role: "system", content: "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Do not invent facts, prices, promises, or personal information. Return only the reply text." },
-            { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${String(text).slice(0, 4000)}` },
-          ],
+          messages: secretaryConversationMessages(
+            "You are a warm, concise male Burmese-speaking secretary. Reply naturally and politely in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate. Never use feminine forms such as ရှင်. Maintain continuity with the conversation history. Do not invent facts, prices, promises, or personal information. Return only the reply text.",
+            text,
+            history,
+            catalogContext,
+          ),
         }),
       });
       if (response.ok) {
@@ -1846,14 +1890,26 @@ async function secretaryAutoReply(env, message) {
   if ((connection?.user_id && String(connection.user_id) === senderId) || (secretaryOwnerId(env) && secretaryOwnerId(env) === senderId)) return;
   if (!(await allowSecretaryReply(env, message))) return;
   const text = String(message.text).trim();
+  const history = await loadSecretaryContext(env, message);
+  const userTurn = { role: "user", content: text.slice(0, 2500) };
+  const saveAndSendSecretaryAnswer = async (answer) => {
+    const cleanAnswer = String(answer || "").trim().slice(0, 3500);
+    if (!cleanAnswer) return sendBusinessMessage(env, message, secretaryFallback(message));
+    try {
+      await saveSecretaryContext(env, message, [...history, userTurn, { role: "assistant", content: cleanAnswer }]);
+    } catch (error) {
+      console.log("Secretary context save skipped", error?.message || "unknown error");
+    }
+    return sendBusinessMessage(env, message, escapeHtml(cleanAnswer));
+  };
   await sendBusinessTyping(env, message);
   const endpoint = env.AI_API_URL || "https://api.openai.com/v1/chat/completions";
   const catalogContext = "";
-  const groqAnswer = await groqSecretaryReply(env, text, catalogContext);
-  if (groqAnswer) return sendBusinessMessage(env, message, escapeHtml(groqAnswer));
+  const groqAnswer = await groqSecretaryReply(env, text, catalogContext, history);
+  if (groqAnswer) return saveAndSendSecretaryAnswer(groqAnswer);
   if (!env.AI_API_KEY) {
-    const openAiAnswer = await openAiSecretaryReply(env, text, catalogContext);
-    return sendBusinessMessage(env, message, openAiAnswer ? escapeHtml(openAiAnswer) : secretaryFallback(message));
+    const openAiAnswer = await openAiSecretaryReply(env, text, catalogContext, history);
+    return openAiAnswer ? saveAndSendSecretaryAnswer(openAiAnswer) : saveAndSendSecretaryAnswer(secretaryFallback(message));
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
@@ -1866,22 +1922,23 @@ async function secretaryAutoReply(env, message) {
         model: env.AI_MODEL || "gemini-3.8-flash",
         temperature: 0.35,
         max_tokens: 500,
-        messages: [
-          { role: "system", content: "You are a warm, concise male Burmese-speaking secretary replying automatically on behalf of the account owner. Read and understand the customer's entire message, infer the intent, and answer helpfully and naturally in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not perform catalog/book searches in this Secretary Mode. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the owner must decide, say that the owner will follow up. Return only the reply text." },
-          { role: "user", content: `${catalogContext ? `Known book catalog:\n${catalogContext}\n\n` : ""}Customer message:\n${text.slice(0, 4000)}` },
-        ],
+        messages: secretaryConversationMessages(
+          "You are a warm, concise male Burmese-speaking secretary replying automatically on behalf of the account owner. Read the conversation history and maintain the current topic unless the customer clearly changes it. Infer the intent and answer helpfully and naturally in a male Burmese style using ခင်ဗျာ or ပါဗျာ when appropriate; never use feminine forms such as ရှင်. Do not perform catalog/book searches in this Secretary Mode. Do not claim to be the owner. Do not invent personal facts, prices, availability, or promises. If the owner must decide, say that the owner will follow up. Return only the reply text.",
+          text,
+          history,
+          catalogContext,
+        ),
       }),
     });
     if (!response.ok) throw new Error(`Secretary AI HTTP ${response.status}`);
     const payload = await response.json();
     const answer = String(payload?.choices?.[0]?.message?.content || "").trim().slice(0, 3500);
     if (!answer) throw new Error("empty secretary auto reply");
-    return sendBusinessMessage(env, message, escapeHtml(answer));
+    return saveAndSendSecretaryAnswer(answer);
   } catch (error) {
     console.error("Secretary auto reply failed", error?.message || "unknown error");
-    const openAiAnswer = await openAiSecretaryReply(env, text, catalogContext);
-    if (openAiAnswer) return sendBusinessMessage(env, message, escapeHtml(openAiAnswer));
-    return sendBusinessMessage(env, message, secretaryFallback(message));
+    const openAiAnswer = await openAiSecretaryReply(env, text, catalogContext, history);
+    return openAiAnswer ? saveAndSendSecretaryAnswer(openAiAnswer) : saveAndSendSecretaryAnswer(secretaryFallback(message));
   } finally {
     clearTimeout(timeout);
   }
