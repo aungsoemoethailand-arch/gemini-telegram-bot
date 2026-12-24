@@ -3547,7 +3547,7 @@ async function handleCommand(env, message) {
 <code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
 <code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
 <code>/stats</code> — catalog အခြေအနေ
-<code>/popular</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ
+<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ
 Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
 
 <b>🤖 AI အမေးအဖြေ</b>
@@ -3823,7 +3823,7 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
   if (["/ban", "/unban", "/kick", "/remove", "/mute", "/unmute"].includes(command)) {
     if (await moderateMember(env, message, command.slice(1), args)) return null;
   }
-  if (command === "/popular") {
+  if (command === "/top" || command === "/popular") {
     const period = ["week", "month", "all"].includes(String(args[0] || "").toLowerCase()) ? String(args[0]).toLowerCase() : "all";
     return reply(await popularSearchReport(env, message, period));
   }
@@ -3961,7 +3961,7 @@ const KNOWN_BOT_COMMANDS = new Set([
   "/check",
   "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/teach", "/teachlist", "/teachdel", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
-  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
+  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/top", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff",
 ]);
 
 function isKnownBotCommand(text) {
