@@ -1264,7 +1264,8 @@ async function allowSecretaryReply(env, message) {
   const now = Math.floor(Date.now() / 1000);
   if (!connectionId || !chatId) return false;
   const minimumInterval = Math.max(5, Number(env.SECRETARY_MIN_REPLY_INTERVAL_SECONDS || 12));
-  const hourlyLimit = Math.max(1, Number(env.SECRETARY_MAX_REPLIES_PER_HOUR || 20));
+  const configuredHourlyLimit = Number(env.SECRETARY_MAX_REPLIES_PER_HOUR || 0);
+  const hourlyLimit = configuredHourlyLimit > 0 ? configuredHourlyLimit : 0;
   const row = await env.DB.prepare(
     "SELECT window_started_at,last_replied_at,reply_count FROM secretary_rate_limits WHERE connection_id=? AND chat_id=?"
   ).bind(connectionId, chatId).first();
@@ -1275,7 +1276,7 @@ async function allowSecretaryReply(env, message) {
     count = 0;
   }
   if (row && now - Number(row.last_replied_at || 0) < minimumInterval) return false;
-  if (count >= hourlyLimit) return false;
+  if (hourlyLimit > 0 && count >= hourlyLimit) return false;
   await env.DB.prepare(
     `INSERT INTO secretary_rate_limits(connection_id,chat_id,window_started_at,last_replied_at,reply_count)
      VALUES(?,?,?,?,?)
