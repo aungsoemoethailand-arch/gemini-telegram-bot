@@ -1,5 +1,5 @@
 import Rabbit from "rabbit-node";
-import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingPermissionDecision, paginate } from "./missingRequests.js";
+import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingConfirmationBlocks, missingPermissionDecision, missingRequestDecision, paginate } from "./missingRequests.js";
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
@@ -2665,7 +2665,7 @@ async function missingRequestRichButton(env, query, chatType, label = "🔔 ရ�
   return null;
 }
 
-async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "", chatType = "private", englishHint = "") {
+async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "", chatType = "private", englishHint = "", editMessageId = null) {
   if (chatType !== "channel_dm" && chatType !== "private") {
     return sendMessage(env, chatId, `${mention ? `${mention} ရေ၊ ` : ""}<b>${escapeHtml(query)}</b> — ${nextNoResult(chatId)}`, cleanup);
   }
@@ -2685,7 +2685,9 @@ async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "
   if (noResultMenuButton) blocks.push({ type: "buttons", align: "center", buttons: [noResultMenuButton] });
   if (richSearchEnabled(env, chatType)) {
     try {
-      return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+      return editMessageId
+        ? await editRichMessage(env, chatId, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
     } catch (error) {
       console.error("Rich missing-book message failed; using HTML fallback", error?.message || "unknown error");
     }
@@ -2696,34 +2698,45 @@ async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "
   const fallbackRows = [];
   if (button) fallbackRows.push([button]);
   if (noResultMenuButton) fallbackRows.push([noResultMenuButton]);
-  return sendMessage(env, chatId, htmlText, {
+  const payload = {
     ...cleanup,
     ...(fallbackRows.length ? { reply_markup: { inline_keyboard: fallbackRows } } : {}),
-  });
+  };
+  return editMessageId ? editMessage(env, chatId, editMessageId, htmlText, payload) : sendMessage(env, chatId, htmlText, payload);
 }
 
-async function sendMissingConfirmation(env, message, requestRow) {
-  const blocks = [
-    { type: "heading", size: 2, text: "🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်" },
-    { type: "paragraph", text: `“${requestRow.query_text}” ကို တောင်းဆိုထားတဲ့အဖြစ် မှတ်ထားပြီးပါပြီ။\n\nဒီစာအုပ်ကို channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။ တောင်းထားတာတွေကို /myrequests နဲ့ ကြည့်နိုင်ပြီး မလိုတော့ရင် ပယ်ဖျက်နိုင်ပါတယ်။` },
-    { type: "buttons", align: "center", buttons: [{ text: "❌ တောင်းဆိုမှု ပယ်ဖျက်မယ်", callback_data: `miss:cancel:${requestRow.id}` }] },
-  ];
+// Edit the tapped no-result/fuzzy message in place into the confirmation so
+// the 🔔 button is consumed and can never be tapped again into duplicates.
+async function sendMissingConfirmation(env, message, requestRow, editMessageId = null) {
+  const blocks = missingConfirmationBlocks(requestRow);
   const extra = directMessageExtra(message);
+  const fallbackRows = [
+    [{ text: "❌ တောင်းဆိုမှု ပယ်ဖျက်မယ်", callback_data: `miss:cancel:${requestRow.id}` }],
+    [{ text: "🏠 Menu", callback_data: "menu:home" }],
+  ];
+  const htmlText = `🔔 <b>တောင်းဆိုမှု မှတ်ထားပြီရှင်</b>\n\n“${escapeHtml(requestRow.query_text)}” ကို တောင်းဆိုထားတဲ့အဖြစ် မှတ်ထားပြီးပါပြီ။\n\nဒီစာအုပ်ကို channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။ တောင်းထားတာတွေကို Menu &gt; 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ ကြည့်နိုင်ပြီး မလိုတော့ရင် ပယ်ဖျက်နိုင်ပါတယ်။`;
   if (richSearchEnabled(env, "channel_dm")) {
     try {
-      return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
     } catch (error) {
       console.error("Rich missing confirmation failed; using HTML fallback", error?.message || "unknown error");
     }
   }
-  return sendMessage(env, message.chat.id,
-    `🔔 <b>တောင်းဆိုမှု မှတ်ထားပြီရှင်</b>\n\n“${escapeHtml(requestRow.query_text)}” ကို တောင်းဆိုထားတဲ့အဖြစ် မှတ်ထားပြီးပါပြီ။\n\nဒီစာအုပ်ကို channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။ တောင်းထားတာတွေကို /myrequests နဲ့ ကြည့်နိုင်ပြီး မလိုတော့ရင် ပယ်ဖျက်နိုင်ပါတယ်။`,
-    { ...extra, reply_markup: { inline_keyboard: [[{ text: "❌ တောင်းဆိုမှု ပယ်ဖျက်မယ်", callback_data: `miss:cancel:${requestRow.id}` }]] } });
+  const payload = { ...extra, reply_markup: { inline_keyboard: fallbackRows } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, htmlText, payload)
+    : sendMessage(env, message.chat.id, htmlText, payload);
 }
 
 async function handleMissingRequestCallback(env, query, token) {
   const message = query.message;
+  const answer = (text) => telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id, ...(text ? { text } : {}),
+  }).catch(() => {});
   if (!isChannelDirectMessage(message)) {
+    await answer("Channel Direct Message မှာပဲ တောင်းထားနိုင်ပါတယ်ရှင်။");
     const cleanup = isGroupMessage(message) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {};
     return sendMessage(env, message.chat.id,
       `စာအုပ်တောင်းထားတာကို Channel Direct Message မှာပဲ လက်ခံပါတယ်ရှင်။ ${CHANNEL_DM_URL} မှာ စာအုပ်နာမည် ရှာပြီး တောင်းထားပေးပါနော်။`,
@@ -2733,63 +2746,105 @@ async function handleMissingRequestCallback(env, query, token) {
     "SELECT query_key,query_text FROM missing_book_request_prompts WHERE token=?"
   ).bind(token).first();
   if (!prompt?.query_key) {
-    return sendMessage(env, message.chat.id,
+    await answer("ဒီခလုတ် သက်တမ်းကုန်သွားပါပြီရှင်။");
+    return editMessage(env, message.chat.id, message.message_id,
       "ဒီတောင်းဆိုမှု ခလုတ် သက်တမ်းကုန်သွားပါပြီရှင်။ စာအုပ်နာမည်ကို ပြန်ရေးရှာပြီး ထပ်တောင်းထားပေးပါနော်။",
-      directMessageExtra(message));
+      { reply_markup: { inline_keyboard: [[{ text: "🏠 Menu", callback_data: "menu:home" }]] } }
+    ).catch(() => null);
   }
   // The book may have arrived between the search and the button tap.
   const existing = await searchBooks(env, prompt.query_text);
   if (existing.length) {
+    await answer("ဒီစာအုပ် ရနေပါပြီရှင် 🎉");
     return sendSearch(env, message.chat.id, prompt.query_text, directMessageExtra(message), false,
-      { user: query.from, chatType: "channel_dm" }, existing);
+      { user: query.from, chatType: "channel_dm", recordPopular: false }, existing, "", message.message_id)
+      .catch(() => null);
   }
   const now = Math.floor(Date.now() / 1000);
   const topicId = directMessageExtra(message).direct_messages_topic_id ?? null;
-  await env.DB.prepare(
-    `INSERT INTO missing_book_requests(query_key,query_text,user_id,chat_id,topic_id,status,request_count,first_requested_at,last_requested_at)
-     VALUES(?,?,?,?,?,'pending',1,?,?)
-     ON CONFLICT(query_key,user_id) DO UPDATE SET
-       query_text=excluded.query_text, chat_id=excluded.chat_id, topic_id=excluded.topic_id,
-       status='pending', request_count=missing_book_requests.request_count+1,
-       last_requested_at=excluded.last_requested_at, last_error='',
-       notified_at=NULL, dismissed_by='', dismissed_at=NULL`
-  ).bind(prompt.query_key, prompt.query_text, String(query.from.id), String(message.chat.id), topicId, now, now).run();
+  const prior = await env.DB.prepare(
+    "SELECT id,status FROM missing_book_requests WHERE query_key=? AND user_id=?"
+  ).bind(prompt.query_key, String(query.from.id)).first();
+  const decision = missingRequestDecision(prior?.status);
+  if (decision === "already-pending") {
+    // Double/repeat tap of the same prompt: refresh delivery target only.
+    // request_count must never inflate from duplicate taps.
+    await env.DB.prepare(
+      "UPDATE missing_book_requests SET query_text=?, chat_id=?, topic_id=? WHERE id=? AND status='pending'"
+    ).bind(prompt.query_text, String(message.chat.id), topicId, prior.id).run();
+    await answer("တောင်းဆိုမှု မှတ်ထားပြီးသားပါရှင် 🔔");
+  } else if (decision === "reactivate") {
+    await env.DB.prepare(
+      `UPDATE missing_book_requests SET query_text=?, chat_id=?, topic_id=?, status='pending',
+         request_count=request_count+1, last_requested_at=?, last_error='',
+         notified_at=NULL, dismissed_by='', dismissed_at=NULL WHERE id=?`
+    ).bind(prompt.query_text, String(message.chat.id), topicId, now, prior.id).run();
+    await answer("🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်");
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO missing_book_requests(query_key,query_text,user_id,chat_id,topic_id,status,request_count,first_requested_at,last_requested_at)
+       VALUES(?,?,?,?,?,'pending',1,?,?)
+       ON CONFLICT(query_key,user_id) DO NOTHING`
+    ).bind(prompt.query_key, prompt.query_text, String(query.from.id), String(message.chat.id), topicId, now, now).run();
+    await answer("🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်");
+  }
   const row = await env.DB.prepare(
     "SELECT id,query_text FROM missing_book_requests WHERE query_key=? AND user_id=?"
   ).bind(prompt.query_key, String(query.from.id)).first();
   if (!row) return null;
-  return sendMissingConfirmation(env, message, row);
+  // Edit in place: consumes the 🔔 button. If the edit itself fails the
+  // original button stays and a re-tap is idempotent, so never send a
+  // duplicate confirmation message.
+  return sendMissingConfirmation(env, message, row, message.message_id).catch((error) => {
+    console.error("Missing confirmation edit failed", error?.message || "unknown error");
+    return null;
+  });
 }
 
-async function handleMissingCancelCallback(env, query, requestId) {
+async function handleMissingCancelCallback(env, query, requestId, fromList = false, listPage = 0) {
   const message = query.message;
-  const extra = directMessageExtra(message);
+  const answer = (text) => telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id, ...(text ? { text } : {}),
+  }).catch(() => {});
   const row = await env.DB.prepare(
     "SELECT id,query_text,user_id,status FROM missing_book_requests WHERE id=?"
   ).bind(Number(requestId)).first();
   if (!row || String(row.user_id) !== String(query.from?.id)) {
-    return sendMessage(env, message.chat.id, "ဒီတောင်းဆိုမှုကို တောင်းထားတဲ့သူကပဲ ပယ်ဖျက်နိုင်ပါတယ်ရှင်။", extra);
+    await answer("ဒီတောင်းဆိုမှုကို တောင်းထားတဲ့သူကပဲ ပယ်ဖျက်နိုင်ပါတယ်ရှင်။");
+    return null;
   }
-  if (row.status !== "pending") {
-    return sendMessage(env, message.chat.id, `“${escapeHtml(row.query_text)}” တောင်းဆိုမှုက အခုအခြေအနေမှာ ပယ်ဖျက်စရာ မလိုတော့ပါဘူးရှင်။`, extra);
+  if (row.status === "pending") {
+    await env.DB.prepare(
+      "UPDATE missing_book_requests SET status='cancelled' WHERE id=? AND status='pending'"
+    ).bind(row.id).run();
+    await answer("✅ တောင်းဆိုမှု ပယ်ဖျက်ပြီးပါပြီ");
+  } else if (row.status === "cancelled") {
+    await answer("ပယ်ဖျက်ပြီးသားပါရှင်");
+  } else {
+    await answer("ဒီတောင်းဆိုမှုက အခုအခြေအနေမှာ ပယ်ဖျက်စရာ မလိုတော့ပါဘူးရှင်။");
+    return null;
   }
-  await env.DB.prepare(
-    "UPDATE missing_book_requests SET status='cancelled' WHERE id=? AND status='pending'"
-  ).bind(row.id).run();
+  if (fromList) {
+    // Re-render the my-requests list in the same message.
+    return handleMyRequestsCommand(env, { ...message, from: query.from }, message.message_id, listPage)
+      .catch(() => null);
+  }
   const blocks = [
     { type: "heading", size: 2, text: "✅ တောင်းဆိုမှု ပယ်ဖျက်ပြီးပါပြီ" },
     { type: "paragraph", text: `“${row.query_text}” အတွက် အသိပေးမှု မပို့တော့ပါဘူးရှင်။ နောက်မှ ပြန်လိုချင်ရင် စာအုပ်နာမည် ပြန်ရှာပြီး တောင်းထားနိုင်ပါတယ်။` },
+    { type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] },
   ];
   if (richSearchEnabled(env, "channel_dm")) {
     try {
-      return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+      return await editRichMessage(env, message.chat.id, message.message_id, { blocks, is_rtl: false });
     } catch (error) {
-      console.error("Rich missing cancel failed; using HTML fallback", error?.message || "unknown error");
+      console.error("Rich missing cancel edit failed; using HTML fallback", error?.message || "unknown error");
     }
   }
-  return sendMessage(env, message.chat.id,
+  return editMessage(env, message.chat.id, message.message_id,
     `✅ <b>တောင်းဆိုမှု ပယ်ဖျက်ပြီးပါပြီ</b>\n\n“${escapeHtml(row.query_text)}” အတွက် အသိပေးမှု မပို့တော့ပါဘူးရှင်။`,
-    extra);
+    { reply_markup: { inline_keyboard: [[{ text: "🏠 Menu", callback_data: "menu:home" }]] } }
+  ).catch(() => null);
 }
 
 async function missingCandidateKeysForBook(env, book) {
@@ -2972,7 +3027,7 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
         console.error("Rich missing list failed; using HTML fallback", error?.message || "unknown error");
       }
     }
-    return sendMessage(env, chat.id, "📋 <b>တောင်းထားတဲ့ စာအုပ်စာရင်း</b>\n\nအခုလက်ရှိ မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။", cleanup);
+    return editMessageId ? editMessage(env, chat.id, editMessageId, "📋 <b>တောင်းထားတဲ့ စာအုပ်စာရင်း</b>\n\nအခုလက်ရှိ မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။", cleanup) : sendMessage(env, chat.id, "📋 <b>တောင်းထားတဲ့ စာအုပ်စာရင်း</b>\n\nအခုလက်ရှိ မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။", cleanup);
   }
   const { page: safePage, pageCount, items } = paginate(groups, page, MISSING_LIST_PAGE_SIZE);
   const totalUsers = new Set((rows.results || []).map((row) => String(row.user_id))).size;
@@ -3018,10 +3073,10 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
       console.error("Rich missing list failed; using HTML fallback", error?.message || "unknown error");
     }
   }
-  return sendMessage(env, chat.id, fallbackLines.join("\n"), {
-    ...cleanup,
-    reply_markup: { inline_keyboard: fallbackButtons },
-  });
+  const listPayload = { ...cleanup, reply_markup: { inline_keyboard: fallbackButtons } };
+  return editMessageId
+    ? editMessage(env, chat.id, editMessageId, fallbackLines.join("\n"), listPayload)
+    : sendMessage(env, chat.id, fallbackLines.join("\n"), listPayload);
 }
 
 async function handleMissingListCommand(env, message) {
@@ -3040,7 +3095,7 @@ async function handleMissingListCommand(env, message) {
   return sendMissingList(env, message.chat, Number.isInteger(pageArg) && pageArg > 0 ? pageArg - 1 : 0);
 }
 
-async function handleMyRequestsCommand(env, message) {
+async function handleMyRequestsCommand(env, message, editMessageId = null, page = 0) {
   const cleanup = { ...missingListCleanup(env, message.chat), ...directMessageExtra(message) };
   if (!isChannelDirectMessage(message)) {
     const blocks = [
@@ -3062,17 +3117,26 @@ async function handleMyRequestsCommand(env, message) {
   }
   const rows = await env.DB.prepare(
     `SELECT id,query_text,last_requested_at FROM missing_book_requests
-     WHERE user_id=? AND status='pending' ORDER BY last_requested_at DESC LIMIT 10`
+     WHERE user_id=? AND status='pending' ORDER BY last_requested_at DESC`
   ).bind(String(message.from.id)).all();
-  const requests = rows.results || [];
+  const allRequests = rows.results || [];
+  // 5 per page like shelf/popular so the card never gets very long.
+  const { page: safePage, pageCount, items: requests } = shelfPage(allRequests, page, 5);
   const blocks = [{ type: "heading", size: 2, text: "🔔 တောင်းထားတဲ့ စာအုပ်များ" }];
-  if (!requests.length) {
+  if (!allRequests.length) {
     blocks.push({ type: "paragraph", text: "အခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။ စာအုပ်နာမည် ရှာလို့ မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပါတယ်။" });
   } else {
     blocks.push({ type: "paragraph", text: "channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။" });
+    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
     for (const [index, row] of requests.entries()) {
-      blocks.push({ type: "paragraph", text: `${index + 1}. ${row.query_text}` });
-      blocks.push({ type: "buttons", align: "left", buttons: [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}` }] });
+      blocks.push({ type: "paragraph", text: `${safePage * 5 + index + 1}. ${row.query_text}` });
+      blocks.push({ type: "buttons", align: "left", buttons: [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}:list${safePage}` }] });
+    }
+    if (pageCount > 1) {
+      const nav = [];
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:requests:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:requests:${safePage + 1}` });
+      blocks.push({ type: "buttons", align: "center", buttons: nav });
     }
   }
   if (channelMenuEnabled(env)) {
@@ -3080,18 +3144,32 @@ async function handleMyRequestsCommand(env, message) {
   }
   if (richSearchEnabled(env, "channel_dm")) {
     try {
-      return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, cleanup);
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, cleanup);
     } catch (error) {
       console.error("Rich myrequests failed; using HTML fallback", error?.message || "unknown error");
     }
   }
   const lines = ["🔔 <b>တောင်းထားတဲ့ စာအုပ်များ</b>"];
-  if (!requests.length) lines.push("\nအခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။");
-  requests.forEach((row, index) => lines.push(`\n${index + 1}. ${escapeHtml(row.query_text)}`));
-  return sendMessage(env, message.chat.id, lines.join("\n"), {
+  if (!allRequests.length) lines.push("\nအခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။");
+  else lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+  requests.forEach((row, index) => lines.push(`\n${safePage * 5 + index + 1}. ${escapeHtml(row.query_text)}`));
+  const myReqButtons = requests.map((row) => [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}:list${safePage}` }]);
+  if (pageCount > 1) {
+    const nav = [];
+    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:requests:${safePage - 1}` });
+    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:requests:${safePage + 1}` });
+    myReqButtons.push(nav);
+  }
+  if (channelMenuEnabled(env)) myReqButtons.push([{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }]);
+  const myReqPayload = {
     ...cleanup,
-    ...(requests.length ? { reply_markup: { inline_keyboard: requests.map((row) => [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}` }]) } } : {}),
-  });
+    ...(myReqButtons.length ? { reply_markup: { inline_keyboard: myReqButtons } } : {}),
+  };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, lines.join("\n"), myReqPayload)
+    : sendMessage(env, message.chat.id, lines.join("\n"), myReqPayload);
 }
 
 // ---- Channel DM menu + My Shelf + random book ----
@@ -3185,7 +3263,7 @@ async function sendRandomBook(env, message, userId, lastBookId = null, editMessa
         console.error("Rich random empty failed; using HTML fallback", error?.message || "unknown error");
       }
     }
-    return sendMessage(env, message.chat.id, "🎲 အခုလက်ရှိ ရွေးပေးစရာ စာအုပ် မရှိသေးပါဘူးရှင်။", extra);
+    return editMessageId ? editMessage(env, message.chat.id, editMessageId, "🎲 အခုလက်ရှိ ရွေးပေးစရာ စာအုပ် မရှိသေးပါဘူးရှင်။", { reply_markup: { inline_keyboard: [[{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }]] } }) : sendMessage(env, message.chat.id, "🎲 အခုလက်ရှိ ရွေးပေးစရာ စာအုပ် မရှိသေးပါဘူးရှင်။", extra);
   }
   const saved = (await savedBookIds(env, userId, [book.id])).has(Number(book.id));
   const toggle = shelfToggleButton(book, saved, `r${book.id}`);
@@ -3275,7 +3353,7 @@ async function sendShelfList(env, message, userId, page = 0, editMessageId = nul
     : sendMessage(env, message.chat.id, fallbackLines.join("\n"), payload);
 }
 
-async function sendPopularBooks(env, message, userId, editMessageId = null) {
+async function sendPopularBooks(env, message, userId, editMessageId = null, page = 0) {
   const extra = directMessageExtra(message);
   const rows = await env.DB.prepare(
     `SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users
@@ -3286,17 +3364,21 @@ async function sendPopularBooks(env, message, userId, editMessageId = null) {
      HAVING COUNT(DISTINCT u.user_id) >= 5
      ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10`
   ).all();
-  const popular = rows.results || [];
+  const allPopular = rows.results || [];
+  // 5 per page (top 10 total = 2 pages) so the card stays short.
+  const { page: safePage, pageCount, items: popular } = shelfPage(allPopular, page, 5);
   const blocks = [{ type: "heading", size: 2, text: "🔥 လူကြိုက်များစာအုပ်များ" }];
   const fallbackLines = ["🔥 <b>လူကြိုက်များစာအုပ်များ</b>"];
   const fallbackButtons = [];
-  if (!popular.length) {
+  if (!allPopular.length) {
     blocks.push({ type: "paragraph", text: "အနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။" });
     fallbackLines.push("\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။");
     const randomButton = { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" };
     blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
     fallbackButtons.push([randomButton]);
   } else {
+    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
+    fallbackLines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
     const books = [];
     for (const row of popular) {
       const found = await searchBooks(env, row.query_text);
@@ -3305,20 +3387,28 @@ async function sendPopularBooks(env, message, userId, editMessageId = null) {
     const saved = await savedBookIds(env, userId, books.map((book) => book?.id));
     popular.forEach((row, index) => {
       const book = books[index];
+      const number = safePage * 5 + index + 1;
       const label = book ? `${book.title}${book.author ? ` — ${book.author}` : ""}` : row.query_text;
-      blocks.push({ type: "paragraph", text: `${index + 1}. ${label}\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်` });
-      fallbackLines.push(`\n<b>${index + 1}. ${escapeHtml(label)}</b>\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+      blocks.push({ type: "paragraph", text: `${number}. ${label}\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်` });
+      fallbackLines.push(`\n<b>${number}. ${escapeHtml(label)}</b>\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
       if (book?.link) {
-        const readButton = { text: `📖 ${`${index + 1}. ${book.title}`.slice(0, 58)}`, url: String(book.link) };
+        const readButton = { text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) };
         blocks.push({ type: "buttons", align: "left", buttons: [readButton] });
         fallbackButtons.push([readButton]);
-        const toggle = shelfToggleButton(book, saved.has(Number(book.id)));
+        const toggle = shelfToggleButton(book, saved.has(Number(book.id)), `p${safePage}`);
         if (toggle) {
           blocks.push({ type: "buttons", align: "left", buttons: [toggle] });
           fallbackButtons.push([toggle]);
         }
       }
     });
+    if (pageCount > 1) {
+      const nav = [];
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:popular:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:popular:${safePage + 1}` });
+      blocks.push({ type: "buttons", align: "center", buttons: nav });
+      fallbackButtons.push(nav);
+    }
   }
   const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
   blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
@@ -3361,33 +3451,33 @@ async function handleShelfMenuCallback(env, query, parsed) {
   const editId = message.message_id;
   if (parsed.kind === "home") {
     await answer();
-    return sendChannelMenu(env, message, editId).catch(() => sendChannelMenu(env, message));
+    return sendChannelMenu(env, message, editId).catch(() => null);
   }
   if (parsed.kind === "random") {
     await answer();
     return sendRandomBook(env, message, userId, parsed.lastBookId, editId)
-      .catch(() => sendRandomBook(env, message, userId, parsed.lastBookId));
+      .catch(() => null);
   }
   if (parsed.kind === "shelf") {
     await answer();
     return sendShelfList(env, message, userId, parsed.page, editId)
-      .catch(() => sendShelfList(env, message, userId, parsed.page));
+      .catch(() => null);
   }
   if (parsed.kind === "popular") {
     await answer();
-    return sendPopularBooks(env, message, userId, editId)
-      .catch(() => sendPopularBooks(env, message, userId));
+    return sendPopularBooks(env, message, userId, editId, parsed.page || 0)
+      .catch(() => null);
   }
   if (parsed.kind === "requests") {
     await answer();
-    return handleMyRequestsCommand(env, { ...message, from: query.from });
+    return handleMyRequestsCommand(env, { ...message, from: query.from }, editId, parsed.page || 0).catch(() => null);
   }
   if (parsed.kind === "remove") {
     await env.DB.prepare("DELETE FROM user_book_shelf WHERE user_id=? AND book_id=?")
       .bind(userId, parsed.bookId).run();
     await answer("စင်ကနေ ဖယ်လိုက်ပါပြီရှင်");
     return sendShelfList(env, message, userId, parsed.page, editId)
-      .catch(() => sendShelfList(env, message, userId, parsed.page));
+      .catch(() => null);
   }
   if (parsed.kind === "toggle") {
     const book = await env.DB.prepare("SELECT id,title FROM books WHERE id=?").bind(parsed.bookId).first();
@@ -3419,6 +3509,27 @@ async function handleShelfMenuCallback(env, query, parsed) {
     }
     if (parsed.context === "s") {
       return sendShelfList(env, message, userId, parsed.contextValue || 0, editId).catch(() => null);
+    }
+    if (parsed.context === "p") {
+      return sendPopularBooks(env, message, userId, editId, parsed.contextValue || 0).catch(() => null);
+    }
+    if (parsed.context === "c") {
+      return catalogPage(env, message.chat.id, "books", parsed.contextValue || 0, {}, editId, "channel_dm", userId)
+        .catch(() => null);
+    }
+    if (parsed.context === "q" && parsed.contextToken) {
+      const cached = searchSessionCache.get(parsed.contextToken);
+      const session = cached ? { query: cached } : await env.DB.prepare(
+        "SELECT query FROM search_sessions WHERE token=? AND created_at>=?"
+      ).bind(parsed.contextToken, Math.floor(Date.now() / 1000) - 86400).first().catch(() => null);
+      if (!session) return null;
+      let stored;
+      try { stored = JSON.parse(String(session.query || "")); } catch { return null; }
+      return sendSearchPage(env, message.chat.id, stored.query, parsed.contextValue || 0,
+        directMessageExtra(message), Boolean(stored.exact), parsed.contextToken, editId,
+        stored.mention || "", stored.introIndex ?? null,
+        Array.isArray(stored.rows) ? stored.rows : null,
+        stored.formatRequest || "", "channel_dm", userId).catch(() => null);
     }
     return null;
   }
@@ -3660,7 +3771,8 @@ function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, form
     blocks.push({ type: "paragraph", text: `${number}. ${title}${author ? ` — ${author}` : ""}${category ? `\n🏷️ ${category}` : ""}` });
     if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
     if (shelf && row.id) {
-      blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }] });
+      const ctx = shelf.token ? `:q${shelf.token}.${safePage}` : "";
+      blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${ctx}` }] });
     }
   });
   if (pageCount > 1) {
@@ -3696,7 +3808,7 @@ function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf 
       blocks.push({ type: "paragraph", text: details });
       if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
       if (shelf && row.id) {
-        blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }] });
+        blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}:c${safePage}` }] });
       }
     }
   });
@@ -3737,14 +3849,14 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   if (formatRequest === "pdf") lines.push(`\n${nextPdfNote(chatId)}`);
   lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
   const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
-    ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)) }
+    ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)), token }
     : null;
   const buttons = [];
   visible.forEach((row, index) => {
     const number = safePage * pageSize + index + 1;
     lines.push(`\n<b>${number}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}${row.category ? `\n🏷️ ${escapeHtml(row.category)}` : ""}`);
     if (row.link) buttons.push([{ text: `📖 ${`${number}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: row.link }]);
-    if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }]);
+    if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${token ? `:q${token}.${safePage}` : ""}` }]);
   });
   if (pageCount > 1) {
     const nav = [];
@@ -3767,7 +3879,7 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   return editMessageId ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload) : sendMessage(env, chatId, lines.join("\n"), payload);
 }
 
-async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speaker = null, prefetchedRows = null, formatRequest = "") {
+async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speaker = null, prefetchedRows = null, formatRequest = "", editMessageId = null) {
   const token = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
   const mention = speaker?.chatType && speaker.chatType !== "private" ? userMention(speaker.user) : "";
   const introIndex = nextSearchIntro(chatId);
@@ -3784,11 +3896,11 @@ async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speak
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, storedQuery, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Search session persistence skipped", error?.message || "unknown error"));
-  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, null, mention, introIndex, rows, formatRequest, speaker?.chatType || "private", speaker?.user?.id || null);
+  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, editMessageId, mention, introIndex, rows, formatRequest, speaker?.chatType || "private", speaker?.user?.id || null);
 }
 
 async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null, chatType = "private", userId = null) {
-  const pageSize = ["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE;
+  const pageSize = chatType === "channel_dm" ? 5 : (["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE);
   let items;
   if (kind === "authors") {
     const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,is_review FROM books WHERE author<>'' ORDER BY author").all();
@@ -3838,6 +3950,11 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
   const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
     ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)) }
     : null;
+  if (shelf && kind === "books") {
+    visible.forEach((row) => {
+      if (row.id) buttons.push([{ text: `${saveToggleLabel(shelf.savedIds.has(Number(row.id)))} — ${String(row.title || "").slice(0, 40)}`, callback_data: `shelf:toggle:${row.id}:c${safePage}` }]);
+    });
+  }
   if (shelf) buttons.push([{ text: "🏠 Menu", callback_data: "menu:home" }]);
   const payload = { ...cleanup, ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}) };
   if (richSearchEnabled(env, chatType)) {
@@ -3853,7 +3970,7 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
   return editMessageId ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload) : sendMessage(env, chatId, lines.join("\n"), payload);
 }
 
-async function categoryPage(env, chatId, cleanup = {}, chatType = "private") {
+async function categoryPage(env, chatId, cleanup = {}, chatType = "private", page = 0, editMessageId = null) {
   const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,is_review FROM books").all();
   const counts = new Map();
   let total = 0;
@@ -3868,6 +3985,18 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private") {
   }
   const items = [...counts.values()].sort((a, b) => b.count - a.count || a.display.localeCompare(b.display));
   const max = Math.max(1, ...items.map((item) => item.count));
+  // Channel DM: 5 per page like other lists; elsewhere keep the full list.
+  const paged = chatType === "channel_dm"
+    ? shelfPage(items, page, 5)
+    : { page: 0, pageCount: 1, items };
+  const safePage = paged.page;
+  const pageCount = paged.pageCount;
+  const visibleItems = paged.items;
+  const nav = [];
+  if (pageCount > 1) {
+    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `cat:${safePage - 1}` });
+    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `cat:${safePage + 1}` });
+  }
   const updated = new Date().toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
   const lines = [
     `<b>🏷️ စာအုပ်အမျိုးအစား စာရင်း</b>`,
@@ -3876,10 +4005,11 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private") {
     `🕒 နောက်ဆုံး update — <code>${updated}</code>`,
     ``,
     `<b>အမျိုးအစားအလိုက် အရေအတွက်</b>`,
+    ...(pageCount > 1 ? [`စာမျက်နှာ ${safePage + 1}/${pageCount}`] : []),
   ];
-  items.forEach((item, index) => {
+  visibleItems.forEach((item, index) => {
     const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
-    lines.push(`${index + 1}. <b>${escapeHtml(item.display)}</b> — <b>${item.count}</b> အုပ် <code>${bar}</code>`);
+    lines.push(`${safePage * 5 + index + 1}. <b>${escapeHtml(item.display)}</b> — <b>${item.count}</b> အုပ် <code>${bar}</code>`);
   });
   lines.push(``, `ရှာရန် — <code>/search ရသ</code> သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။`);
   if (richSearchEnabled(env, chatType)) {
@@ -3888,17 +4018,24 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private") {
         { type: "heading", size: 2, text: "🏷️ စာအုပ်အမျိုးအစား စာရင်း" },
         { type: "paragraph", text: `စာအုပ်စုစုပေါင်း — ${total} အုပ်\nအမျိုးအစားစုစုပေါင်း — ${items.length} မျိုး` },
       ];
-      items.forEach((item, index) => {
+      if (pageCount > 1) blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
+      visibleItems.forEach((item, index) => {
         const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
-        blocks.push({ type: "paragraph", text: `${index + 1}. ${item.display} — ${item.count} အုပ် ${bar}` });
+        blocks.push({ type: "paragraph", text: `${safePage * 5 + index + 1}. ${item.display} — ${item.count} အုပ် ${bar}` });
       });
       blocks.push({ type: "paragraph", text: "ရှာရန် — /search ရသ သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။" });
-      return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
+      if (nav.length) blocks.push({ type: "buttons", align: "center", buttons: nav });
+      return editMessageId
+        ? await editRichMessage(env, chatId, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
     } catch (error) {
       console.error("Rich category page failed; using HTML fallback", error?.message || "unknown error");
     }
   }
-  return sendMessage(env, chatId, lines.join("\n"), cleanup);
+  const payload = { ...cleanup, ...(nav.length ? { reply_markup: { inline_keyboard: [nav] } } : {}) };
+  return editMessageId
+    ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload)
+    : sendMessage(env, chatId, lines.join("\n"), payload);
 }
 
 async function sendReviews(env, chatId, query, reviews, cleanup = {}) {
@@ -4575,7 +4712,7 @@ async function handleCommand(env, message) {
 <code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
 <code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
 <code>/stats</code> — catalog အခြေအနေ
-<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ခလုတ်တွေ ပေါ်ပြီး စာအုပ်အမှတ်မထင်၊ ကိုယ့်စာအုပ်စင်၊ လူကြိုက်များစာအုပ်တွေကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။ စာအုပ်ရှာတွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပါတယ်။\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ <code>/myrequests</code> — တောင်းထားတာတွေ ကြည့်/ပယ်ဖျက်ရန် (Channel Direct Message)
+<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ခလုတ်တွေ ပေါ်ပြီး စာအုပ်အမှတ်မထင်၊ ကိုယ့်စာအုပ်စင်၊ လူကြိုက်များစာအုပ်တွေကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။ စာအုပ်ရှာတွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပါတယ်။\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ တောင်းထားတာတွေကို Channel Direct Message Menu &gt; 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ ကြည့်/ပယ်ဖျက်နိုင်ပါတယ်။
 Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
 
 <b>🤖 AI အမေးအဖြေ</b>
@@ -5136,7 +5273,9 @@ async function handleMessage(env, message) {
 async function handleCallback(env, query) {
   const shelfMenuParsed = parseShelfMenuCallback(query.data);
   if (shelfMenuParsed && query.message) return handleShelfMenuCallback(env, query, shelfMenuParsed);
-  telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+  if (!/^(miss:|fuzzy:)/.test(String(query.data || ""))) {
+    telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+  }
   const action = query.data;
   const message = query.message;
   if (!message) return;
@@ -5188,10 +5327,12 @@ async function handleCallback(env, query) {
   if (action === "help_authors") return handleCommand(env, { chat: message.chat, text: "/authors" });
   if (action === "help_books") return handleCommand(env, { chat: message.chat, text: "/books" });
   if (action === "help_stats") return handleCommand(env, { chat: message.chat, text: "/stats" });
+  const catMatch = String(action || "").match(/^cat:(\d+)$/);
+  if (catMatch) return categoryPage(env, message.chat.id, directMessageExtra(message), searchChatType(message), Number(catMatch[1]), message.message_id).catch(() => null);
   const missRequestMatch = String(action || "").match(/^miss:req:([a-z0-9]+)$/);
   if (missRequestMatch) return handleMissingRequestCallback(env, query, missRequestMatch[1]);
-  const missCancelMatch = String(action || "").match(/^miss:cancel:(\d+)$/);
-  if (missCancelMatch) return handleMissingCancelCallback(env, query, missCancelMatch[1]);
+  const missCancelMatch = String(action || "").match(/^miss:cancel:(\d+)(?::list(\d*))?$/);
+  if (missCancelMatch) return handleMissingCancelCallback(env, query, missCancelMatch[1], missCancelMatch[2] !== undefined, missCancelMatch[2] ? Number(missCancelMatch[2]) : 0);
   const missListMatch = String(action || "").match(/^miss:list:(\d+)$/);
   if (missListMatch) {
     if (!(await canUseMissingList(env, message.chat, query.from, message.sender_chat))) {
@@ -5208,7 +5349,8 @@ async function handleCallback(env, query) {
       "SELECT query_key,query_text FROM missing_book_request_prompts WHERE token=?"
     ).bind(missDismissMatch[2]).first();
     if (!prompt?.query_key) {
-      return sendMessage(env, message.chat.id, "ဒီ button သက်တမ်းကုန်သွားပါပြီရှင်။ /missing နဲ့ စာရင်း ပြန်ဖွင့်ပေးပါနော်။", missingListCleanup(env, message.chat));
+      return editMessage(env, message.chat.id, message.message_id, "ဒီ button သက်တမ်းကုန်သွားပါပြီရှင်။ စာရင်း ပြန်ဖွင့်ပေးပါနော်။",
+        { reply_markup: { inline_keyboard: [[{ text: "📋 စာရင်း ပြန်ဖွင့်မယ်", callback_data: "miss:list:0" }]] } }).catch(() => null);
     }
     const pendingRow = await env.DB.prepare(
       "SELECT COUNT(DISTINCT user_id) AS users, COUNT(*) AS rows FROM missing_book_requests WHERE query_key=? AND status='pending'"
@@ -5230,25 +5372,23 @@ async function handleCallback(env, query) {
           console.error("Rich dismiss confirmation failed; using HTML fallback", error?.message || "unknown error");
         }
       }
-      return sendMessage(env, message.chat.id,
+      return editMessage(env, message.chat.id, message.message_id,
         `🗑️ <b>တောင်းဆိုမှု ပယ်ဖျက်မှာ သေချာလား</b>\n\n“${escapeHtml(prompt.query_text)}” ကို လူ ${Number(pendingRow?.users || 0)} ယောက် တောင်းထားပါတယ်။ ပယ်ဖျက်လိုက်ရင် အသိမပေးတော့ပါဘူး။`,
-        { ...missingListCleanup(env, message.chat), reply_markup: { inline_keyboard: [[
+        { reply_markup: { inline_keyboard: [[
           { text: "🗑️ ဟုတ်ကဲ့၊ ပယ်ဖျက်မယ်", callback_data: `miss:dismiss:yes:${missDismissMatch[2]}` },
           { text: "↩️ မပယ်ဖျက်တော့ဘူး", callback_data: "miss:list:0" },
-        ]] } });
+        ]] } }).catch(() => null);
     }
     await env.DB.prepare(
       "UPDATE missing_book_requests SET status='dismissed', dismissed_by=?, dismissed_at=? WHERE query_key=? AND status='pending'"
     ).bind(String(query.from?.id || ""), Math.floor(Date.now() / 1000), prompt.query_key).run();
-    await sendMessage(env, message.chat.id,
-      `✅ “${escapeHtml(prompt.query_text)}” တောင်းဆိုမှု ${Number(pendingRow?.rows || 0)} ခုကို ပယ်ဖျက်ပြီးပါပြီရှင်။`,
-      missingListCleanup(env, message.chat));
-    return sendMissingList(env, message.chat, 0);
+    return sendMissingList(env, message.chat, 0, message.message_id).catch(() => null);
   }
   const secretaryMatch = String(action || "").match(/^secretary:(approve|reject):([a-f0-9]+)$/);
   if (secretaryMatch) return handleSecretaryCallback(env, query, secretaryMatch[2], secretaryMatch[1]);
   const fuzzyMatch = String(action || "").match(/^fuzzy:(yes|no):([a-z0-9]+)(?::(\d+))?$/);
   if (fuzzyMatch) {
+    telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
     const [, choice, token, indexText] = fuzzyMatch;
     const cached = searchSessionCache.get(token);
     const session = cached ? { query: cached } : await env.DB.prepare("SELECT query FROM search_sessions WHERE token=? AND created_at>? ").bind(token, Math.floor(Date.now() / 1000) - 86400).first();
@@ -5260,15 +5400,15 @@ async function handleCallback(env, query) {
       const chatType = searchChatType(message);
       if (chatType === "channel_dm" || chatType === "private") {
         const englishHint = chatType === "channel_dm" ? channelEnglishSearchHint(parsed.query, chatType) : "";
-        return sendMissingNoResult(env, message.chat.id, parsed.query, directMessageExtra(message), "", chatType, englishHint);
+        return sendMissingNoResult(env, message.chat.id, parsed.query, directMessageExtra(message), "", chatType, englishHint, message.message_id).catch(() => null);
       }
       return editMessage(env, message.chat.id, message.message_id,
         "ဟုတ်ကဲ့ပါရှင်။ စာအုပ်နာမည်ကို စာလုံးပေါင်းသေချာအောင် ပြန်ရေးပြီး ထပ်ရှာပေးပါနော်။");
     }
     const row = parsed.suggestions?.[Number(indexText)];
     if (!row) return editMessage(env, message.chat.id, message.message_id, "ဒီစာအုပ်ရွေးချယ်မှုကို မတွေ့တော့ပါဘူးရှင်။ ပြန်ရှာပေးပါနော်။");
-    await editMessage(env, message.chat.id, message.message_id, `✅ <b>${escapeHtml(row.title || "စာအုပ်")}</b> ကို ရွေးထားပါတယ်ရှင်။`);
-    return sendSearch(env, message.chat.id, parsed.query, directMessageExtra(message), false, { user: query.from, chatType: searchChatType(message) }, [row]);
+    return sendSearch(env, message.chat.id, parsed.query, directMessageExtra(message), false, { user: query.from, chatType: searchChatType(message) }, [row], "", message.message_id)
+      .catch(() => null);
   }
   const deleteMatch = String(action || "").match(/^delete:(yes|no|pick):([a-z0-9]+)$/);
   if (deleteMatch) {
@@ -5296,7 +5436,7 @@ async function handleCallback(env, query) {
   if (searchMatch) {
     const cachedQuery = searchSessionCache.get(searchMatch[1]);
     const session = cachedQuery ? { query: cachedQuery } : await env.DB.prepare("SELECT query FROM search_sessions WHERE token=? AND created_at>? ").bind(searchMatch[1], Math.floor(Date.now() / 1000) - 86400).first();
-    if (!session) return sendMessage(env, message.chat.id, "ဒီရှာဖွေမှု button သက်တမ်းကုန်သွားပါပြီ။ ပြန်ရှာပါ။");
+    if (!session) return editMessage(env, message.chat.id, message.message_id, "ဒီရှာဖွေမှု button သက်တမ်းကုန်သွားပါပြီရှင်။ စာအုပ်နာမည် ပြန်ရေးရှာပေးပါနော်။").catch(() => null);
     const stored = String(session.query || "");
     let query;
     let exact;
