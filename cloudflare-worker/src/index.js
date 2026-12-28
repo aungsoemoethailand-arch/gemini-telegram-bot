@@ -3,6 +3,7 @@ import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missin
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
+import { isChannelMenuGreeting, parseShelfMenuCallback, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -527,6 +528,7 @@ const BOT_SETTING_DEFS = [
   ["spam_filter", "🚫 Group Spam Word Moderation", "GROUP_SPAM_FILTER_ENABLED"],
   ["foreign_script_filter", "🌐 Foreign-Script Spam Filter", "FOREIGN_SCRIPT_FILTER_ENABLED"],
   ["member_tags", "🏷️ Automatic Member Tags", "MEMBER_TAGS_ENABLED"],
+  ["channel_menu", "❤️ Channel DM Menu + စာအုပ်စင်", "CHANNEL_MENU_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -2494,7 +2496,7 @@ async function mergeAuthorAliases(env, inputNames) {
 // Lightweight catalog load: no raw_text, no 2000 cap. Normalized columns
 // (migration 0027) avoid re-normalizing every row; fall back to computing
 // for any row not yet backfilled. Scales to tens of thousands of books.
-const BOOK_LIGHT_COLUMNS = "chat_id,author,title,category,link,normalized_title,normalized_author,is_review";
+const BOOK_LIGHT_COLUMNS = "id,chat_id,author,title,category,link,normalized_title,normalized_author,is_review";
 async function loadBookSearchEntries(env) {
   const now = Date.now();
   if (!bookRowsCache || now - bookRowsCacheAt > 30000) {
@@ -2602,6 +2604,8 @@ async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "
   buttons.push([{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }]);
   const missingButton = await missingRequestRichButton(env, query, chatType, "🔔 ဒါမဟုတ်ဘူး၊ တောင်းထားမယ်");
   if (missingButton) buttons.push([missingButton]);
+  const fuzzyMenuButton = chatType === "channel_dm" && channelMenuEnabled(env) ? menuHomeButton() : null;
+  if (fuzzyMenuButton) buttons.push([fuzzyMenuButton]);
   if (richSearchEnabled(env, chatType)) {
     try {
       const blocks = [
@@ -2619,6 +2623,7 @@ async function sendFuzzySuggestion(env, chatId, query, cleanup = {}, mention = "
         : "မှန်ကန်တဲ့စာအုပ်ကို ရွေးပါ။ မဟုတ်ရင် စာလုံးပေါင်းကို သေချာရေးပြီး ထပ်ရှာပါ။" });
       blocks.push({ type: "buttons", align: "center", buttons: [{ text: "❌ မဟုတ်ဘူး၊ ပြန်ရှာမယ်", callback_data: `fuzzy:no:${token}` }] });
       if (missingButton) blocks.push({ type: "buttons", align: "center", buttons: [missingButton] });
+      if (fuzzyMenuButton) blocks.push({ type: "buttons", align: "center", buttons: [fuzzyMenuButton] });
       return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
     } catch (error) {
       console.error("Rich fuzzy suggestion failed; using HTML fallback", error?.message || "unknown error");
@@ -2675,6 +2680,8 @@ async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "
     { type: "paragraph", text: `${bodyText}${englishHint ? `\n${englishHint}` : ""}\n\n${hintText}` },
   ];
   if (button) blocks.push({ type: "buttons", align: "center", buttons: [button] });
+  const noResultMenuButton = chatType === "channel_dm" && channelMenuEnabled(env) ? menuHomeButton() : null;
+  if (noResultMenuButton) blocks.push({ type: "buttons", align: "center", buttons: [noResultMenuButton] });
   if (richSearchEnabled(env, chatType)) {
     try {
       return await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
@@ -2685,9 +2692,12 @@ async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "
   const htmlText = chatType === "channel_dm"
     ? `${channelMissingReplyText(env, query)}${englishHint ? `\n\n${englishHint}` : ""}\n\n${escapeHtml(hintText)}`
     : `<b>${escapeHtml(query)}</b> — ${escapeHtml(bodyText)}\n\n${escapeHtml(hintText)}`;
+  const fallbackRows = [];
+  if (button) fallbackRows.push([button]);
+  if (noResultMenuButton) fallbackRows.push([noResultMenuButton]);
   return sendMessage(env, chatId, htmlText, {
     ...cleanup,
-    ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}),
+    ...(fallbackRows.length ? { reply_markup: { inline_keyboard: fallbackRows } } : {}),
   });
 }
 
@@ -3064,6 +3074,9 @@ async function handleMyRequestsCommand(env, message) {
       blocks.push({ type: "buttons", align: "left", buttons: [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}` }] });
     }
   }
+  if (channelMenuEnabled(env)) {
+    blocks.push({ type: "buttons", align: "center", buttons: [{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }] });
+  }
   if (richSearchEnabled(env, "channel_dm")) {
     try {
       return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, cleanup);
@@ -3078,6 +3091,338 @@ async function handleMyRequestsCommand(env, message) {
     ...cleanup,
     ...(requests.length ? { reply_markup: { inline_keyboard: requests.map((row) => [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}` }]) } } : {}),
   });
+}
+
+// ---- Channel DM menu + My Shelf + random book ----
+// User-facing only in Channel Direct Message, Rich buttons only (ordinary
+// inline_keyboard solely as the existing Rich-off/failure fallback).
+// Menu/shelf/random taps never consume search quota or popular stats.
+
+function channelMenuEnabled(env) {
+  return runtimeSetting(env, "channel_menu", settingDefault(env, "CHANNEL_MENU_ENABLED"));
+}
+
+function channelMenuButtons() {
+  return [
+    { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" },
+    { text: "❤️ ကျွန်တော့်စာအုပ်စင်", callback_data: "menu:shelf:0" },
+    { text: "🔥 လူကြိုက်များစာအုပ်များ", callback_data: "menu:popular" },
+    { text: "🔔 တောင်းထားတဲ့စာအုပ်များ", callback_data: "menu:requests" },
+  ];
+}
+
+function menuHomeButton() {
+  return { text: "🏠 Menu", callback_data: "menu:home" };
+}
+
+async function sendChannelMenu(env, message, editMessageId = null) {
+  const extra = directMessageExtra(message);
+  const blocks = [
+    { type: "heading", size: 2, text: "မင်္ဂလာပါရှင် 🙏" },
+    { type: "paragraph", text: "စာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည် ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်ရှင်။ ဒါမှမဟုတ် အောက်က ခလုတ်တွေ နှိပ်ပါနော်။" },
+    ...channelMenuButtons().map((button) => ({ type: "buttons", align: "center", buttons: [button] })),
+  ];
+  if (richSearchEnabled(env, "channel_dm")) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich channel menu failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const text = "<b>မင်္ဂလာပါရှင် 🙏</b>\n\nစာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည် ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်ရှင်။ ဒါမှမဟုတ် အောက်က ခလုတ်တွေ နှိပ်ပါနော်။";
+  const payload = { ...extra, reply_markup: { inline_keyboard: channelMenuButtons().map((button) => [button]) } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, text, payload)
+    : sendMessage(env, message.chat.id, text, payload);
+}
+
+async function savedBookIds(env, userId, bookIds) {
+  const ids = [...new Set((bookIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+  if (!userId || !ids.length || !channelMenuEnabled(env)) return new Set();
+  try {
+    const rows = await env.DB.prepare(
+      `SELECT book_id FROM user_book_shelf WHERE user_id=? AND book_id IN (${ids.map(() => "?").join(",")})`
+    ).bind(String(userId), ...ids).all();
+    return new Set((rows.results || []).map((row) => Number(row.book_id)));
+  } catch (error) {
+    console.log("Shelf lookup skipped", error?.message || "unknown error");
+    return new Set();
+  }
+}
+
+function shelfToggleButton(book, saved, context = "") {
+  if (!book?.id) return null;
+  return {
+    text: saveToggleLabel(saved),
+    callback_data: `shelf:toggle:${book.id}${context ? `:${context}` : ""}`,
+  };
+}
+
+async function sendRandomBook(env, message, userId, lastBookId = null, editMessageId = null, fixedBookId = null) {
+  const extra = directMessageExtra(message);
+  const book = fixedBookId
+    ? await env.DB.prepare("SELECT id,author,title,category,link FROM books WHERE id=?").bind(fixedBookId).first()
+    : await env.DB.prepare(
+      `SELECT id,author,title,category,link FROM books
+       WHERE TRIM(title)<>'' AND TRIM(link)<>'' AND COALESCE(is_review,0)=0 AND id<>?
+       ORDER BY RANDOM() LIMIT 1`
+    ).bind(Number(lastBookId) || 0).first();
+  if (!book) {
+    const blocks = [
+      { type: "heading", size: 2, text: "🎲 စာအုပ်အမှတ်မထင်" },
+      { type: "paragraph", text: "အခုလက်ရှိ ရွေးပေးစရာ စာအုပ် မရှိသေးပါဘူးရှင်။" },
+      { type: "buttons", align: "center", buttons: [{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }] },
+    ];
+    if (richSearchEnabled(env, "channel_dm")) {
+      try {
+        return editMessageId
+          ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+          : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+      } catch (error) {
+        console.error("Rich random empty failed; using HTML fallback", error?.message || "unknown error");
+      }
+    }
+    return sendMessage(env, message.chat.id, "🎲 အခုလက်ရှိ ရွေးပေးစရာ စာအုပ် မရှိသေးပါဘူးရှင်။", extra);
+  }
+  const saved = (await savedBookIds(env, userId, [book.id])).has(Number(book.id));
+  const toggle = shelfToggleButton(book, saved, `r${book.id}`);
+  const blocks = [
+    { type: "heading", size: 2, text: "🎲 ဒီစာအုပ်လေး ဖတ်ကြည့်ပါရှင်" },
+    { type: "paragraph", text: `${book.title}${book.author ? ` — ${book.author}` : ""}${book.category ? `\n🏷️ ${book.category}` : ""}` },
+  ];
+  if (book.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${String(book.title).slice(0, 58)}`, url: String(book.link) }] });
+  if (toggle) blocks.push({ type: "buttons", align: "center", buttons: [toggle] });
+  blocks.push({ type: "buttons", align: "center", buttons: [
+    { text: "🎲 နောက်တစ်အုပ်", callback_data: `menu:random:${book.id}` },
+    menuHomeButton(),
+  ] });
+  if (richSearchEnabled(env, "channel_dm")) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich random book failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const buttons = [];
+  if (book.link) buttons.push([{ text: `📖 ${String(book.title).slice(0, 58)}`, url: String(book.link) }]);
+  if (toggle) buttons.push([toggle]);
+  buttons.push([{ text: "🎲 နောက်တစ်အုပ်", callback_data: `menu:random:${book.id}` }, menuHomeButton()]);
+  const text = `🎲 <b>ဒီစာအုပ်လေး ဖတ်ကြည့်ပါရှင်</b>\n\n<b>${escapeHtml(book.title)}</b>${book.author ? ` — ${escapeHtml(book.author)}` : ""}${book.category ? `\n🏷️ ${escapeHtml(book.category)}` : ""}`;
+  const payload = { ...extra, reply_markup: { inline_keyboard: buttons } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, text, payload)
+    : sendMessage(env, message.chat.id, text, payload);
+}
+
+async function sendShelfList(env, message, userId, page = 0, editMessageId = null) {
+  const extra = directMessageExtra(message);
+  const rows = await env.DB.prepare(
+    `SELECT b.id,b.author,b.title,b.category,b.link
+     FROM user_book_shelf s JOIN books b ON b.id=s.book_id
+     WHERE s.user_id=? AND TRIM(b.title)<>''
+     ORDER BY s.created_at DESC, s.book_id DESC`
+  ).bind(String(userId)).all();
+  const { page: safePage, pageCount, total, items } = shelfPage(rows.results || [], page, 5);
+  const blocks = [{ type: "heading", size: 2, text: `❤️ ကျွန်တော့်စာအုပ်စင် (${total} အုပ်)` }];
+  const fallbackLines = [`❤️ <b>ကျွန်တော့်စာအုပ်စင် (${total} အုပ်)</b>`];
+  const fallbackButtons = [];
+  if (!total) {
+    blocks.push({ type: "paragraph", text: "စာအုပ်စင်ထဲမှာ သိမ်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။ စာအုပ်ရှာတွေ့တဲ့အခါ “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ သိမ်းထားနိုင်ပါတယ်။" });
+    fallbackLines.push("\nစာအုပ်စင်ထဲမှာ သိမ်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။");
+    const randomButton = { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" };
+    blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
+    fallbackButtons.push([randomButton]);
+  } else {
+    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
+    items.forEach((book, index) => {
+      const number = safePage * 5 + index + 1;
+      blocks.push({ type: "paragraph", text: `${number}. ${book.title}${book.author ? ` — ${book.author}` : ""}${book.category ? `\n🏷️ ${book.category}` : ""}` });
+      if (book.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) }] });
+      const removeButton = { text: `🗑️ ဖယ်မယ် — ${String(book.title).slice(0, 40)}`, callback_data: `shelf:remove:${book.id}:${safePage}` };
+      blocks.push({ type: "buttons", align: "left", buttons: [removeButton] });
+      fallbackLines.push(`\n<b>${number}. ${escapeHtml(book.title)}</b>${book.author ? ` — ${escapeHtml(book.author)}` : ""}`);
+      if (book.link) fallbackButtons.push([{ text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) }]);
+      fallbackButtons.push([removeButton]);
+    });
+    if (pageCount > 1) {
+      const nav = [];
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:shelf:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:shelf:${safePage + 1}` });
+      blocks.push({ type: "buttons", align: "center", buttons: nav });
+      fallbackButtons.push(nav);
+    }
+  }
+  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
+  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
+  fallbackButtons.push([homeButton]);
+  if (richSearchEnabled(env, "channel_dm")) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich shelf list failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const payload = { ...extra, reply_markup: { inline_keyboard: fallbackButtons } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, fallbackLines.join("\n"), payload)
+    : sendMessage(env, message.chat.id, fallbackLines.join("\n"), payload);
+}
+
+async function sendPopularBooks(env, message, userId, editMessageId = null) {
+  const extra = directMessageExtra(message);
+  const rows = await env.DB.prepare(
+    `SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users
+     FROM popular_searches s
+     LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key
+     WHERE s.scope='channel_dm'
+     GROUP BY s.scope,s.search_key,s.query_text,s.total_searches
+     HAVING COUNT(DISTINCT u.user_id) >= 5
+     ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10`
+  ).all();
+  const popular = rows.results || [];
+  const blocks = [{ type: "heading", size: 2, text: "🔥 လူကြိုက်များစာအုပ်များ" }];
+  const fallbackLines = ["🔥 <b>လူကြိုက်များစာအုပ်များ</b>"];
+  const fallbackButtons = [];
+  if (!popular.length) {
+    blocks.push({ type: "paragraph", text: "အနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။" });
+    fallbackLines.push("\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။");
+    const randomButton = { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" };
+    blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
+    fallbackButtons.push([randomButton]);
+  } else {
+    const books = [];
+    for (const row of popular) {
+      const found = await searchBooks(env, row.query_text);
+      books.push(found.find((book) => book.title && book.link) || null);
+    }
+    const saved = await savedBookIds(env, userId, books.map((book) => book?.id));
+    popular.forEach((row, index) => {
+      const book = books[index];
+      const label = book ? `${book.title}${book.author ? ` — ${book.author}` : ""}` : row.query_text;
+      blocks.push({ type: "paragraph", text: `${index + 1}. ${label}\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်` });
+      fallbackLines.push(`\n<b>${index + 1}. ${escapeHtml(label)}</b>\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+      if (book?.link) {
+        const readButton = { text: `📖 ${`${index + 1}. ${book.title}`.slice(0, 58)}`, url: String(book.link) };
+        blocks.push({ type: "buttons", align: "left", buttons: [readButton] });
+        fallbackButtons.push([readButton]);
+        const toggle = shelfToggleButton(book, saved.has(Number(book.id)));
+        if (toggle) {
+          blocks.push({ type: "buttons", align: "left", buttons: [toggle] });
+          fallbackButtons.push([toggle]);
+        }
+      }
+    });
+  }
+  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
+  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
+  fallbackButtons.push([homeButton]);
+  if (richSearchEnabled(env, "channel_dm")) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich popular books failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const payload = { ...extra, reply_markup: { inline_keyboard: fallbackButtons } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, fallbackLines.join("\n"), payload)
+    : sendMessage(env, message.chat.id, fallbackLines.join("\n"), payload);
+}
+
+async function handleShelfMenuCallback(env, query, parsed) {
+  const message = query.message;
+  const answer = (text) => telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id,
+    ...(text ? { text } : {}),
+  }).catch(() => {});
+  await refreshRuntimeSettings(env).catch(() => {});
+  if (!message?.chat?.is_direct_messages || message.sender_chat || !query.from?.id || query.from.is_bot) {
+    await answer("ဒီခလုတ်ကို Channel Direct Message မှာပဲ သုံးနိုင်ပါတယ်ရှင်။");
+    return null;
+  }
+  if (await isBotUserBlocked(env, query.from)) {
+    await answer();
+    return null;
+  }
+  if (!channelMenuEnabled(env)) {
+    await answer("ဒီ feature ကို ခဏ ပိတ်ထားပါတယ်ရှင်။");
+    return null;
+  }
+  const userId = String(query.from.id);
+  const editId = message.message_id;
+  if (parsed.kind === "home") {
+    await answer();
+    return sendChannelMenu(env, message, editId).catch(() => sendChannelMenu(env, message));
+  }
+  if (parsed.kind === "random") {
+    await answer();
+    return sendRandomBook(env, message, userId, parsed.lastBookId, editId)
+      .catch(() => sendRandomBook(env, message, userId, parsed.lastBookId));
+  }
+  if (parsed.kind === "shelf") {
+    await answer();
+    return sendShelfList(env, message, userId, parsed.page, editId)
+      .catch(() => sendShelfList(env, message, userId, parsed.page));
+  }
+  if (parsed.kind === "popular") {
+    await answer();
+    return sendPopularBooks(env, message, userId, editId)
+      .catch(() => sendPopularBooks(env, message, userId));
+  }
+  if (parsed.kind === "requests") {
+    await answer();
+    return handleMyRequestsCommand(env, { ...message, from: query.from });
+  }
+  if (parsed.kind === "remove") {
+    await env.DB.prepare("DELETE FROM user_book_shelf WHERE user_id=? AND book_id=?")
+      .bind(userId, parsed.bookId).run();
+    await answer("စင်ကနေ ဖယ်လိုက်ပါပြီရှင်");
+    return sendShelfList(env, message, userId, parsed.page, editId)
+      .catch(() => sendShelfList(env, message, userId, parsed.page));
+  }
+  if (parsed.kind === "toggle") {
+    const book = await env.DB.prepare("SELECT id,title FROM books WHERE id=?").bind(parsed.bookId).first();
+    if (!book || !String(book.title || "").trim()) {
+      await answer("ဒီစာအုပ်က catalog ထဲမှာ မရှိတော့ပါဘူးရှင်။");
+      return null;
+    }
+    const existing = await env.DB.prepare(
+      "SELECT book_id FROM user_book_shelf WHERE user_id=? AND book_id=?"
+    ).bind(userId, parsed.bookId).first();
+    if (existing) {
+      await env.DB.prepare("DELETE FROM user_book_shelf WHERE user_id=? AND book_id=?")
+        .bind(userId, parsed.bookId).run();
+      await answer("စင်ကနေ ဖယ်လိုက်ပါပြီရှင်");
+    } else {
+      const topicId = directMessageExtra(message).direct_messages_topic_id ?? null;
+      await env.DB.prepare(
+        `INSERT INTO user_book_shelf(user_id,book_id,chat_id,direct_messages_topic_id,created_at)
+         VALUES(?,?,?,?,?) ON CONFLICT(user_id,book_id) DO NOTHING`
+      ).bind(userId, parsed.bookId, String(message.chat.id), topicId, Math.floor(Date.now() / 1000)).run();
+      await answer("❤️ စာအုပ်စင်ထဲ သိမ်းလိုက်ပါပြီရှင်");
+    }
+    // Re-render in place where the context is known (random / shelf);
+    // from search results the toast confirms and the label refreshes on
+    // the next search/page render.
+    if (parsed.context === "r") {
+      return sendRandomBook(env, message, userId, null, editId, parsed.contextValue || parsed.bookId)
+        .catch(() => null);
+    }
+    if (parsed.context === "s") {
+      return sendShelfList(env, message, userId, parsed.contextValue || 0, editId).catch(() => null);
+    }
+    return null;
+  }
+  await answer();
+  return null;
 }
 
 async function handleInlineQuery(env, inlineQuery) {
@@ -3297,7 +3642,7 @@ function richMentionText(mention, query) {
   ];
 }
 
-function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token) {
+function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf = null) {
   const pageSize = BOOK_RESULTS_PER_PAGE;
   const visible = rows.slice(safePage * pageSize, (safePage + 1) * pageSize);
   const blocks = [
@@ -3313,6 +3658,9 @@ function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, form
     const category = String(row.category || "");
     blocks.push({ type: "paragraph", text: `${number}. ${title}${author ? ` — ${author}` : ""}${category ? `\n🏷️ ${category}` : ""}` });
     if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
+    if (shelf && row.id) {
+      blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }] });
+    }
   });
   if (pageCount > 1) {
     const buttons = [];
@@ -3320,12 +3668,18 @@ function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, form
     if (safePage < pageCount - 1) buttons.push({ text: "ရှေ့ဆက် ➡️", callback_data: `search:${token}:${safePage + 1}` });
     if (buttons.length) blocks.push({ type: "buttons", align: "center", buttons });
   }
+  if (shelf) {
+    blocks.push({ type: "buttons", align: "center", buttons: [
+      { text: "🎲 နောက်တစ်အုပ်", callback_data: "menu:random" },
+      { text: "🏠 Menu", callback_data: "menu:home" },
+    ] });
+  }
   // Burmese is written left-to-right; enabling RTL makes Telegram align the
   // paragraphs to the right while leaving the rich buttons on the left.
   return { blocks, is_rtl: false };
 }
 
-function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize) {
+function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf = null) {
   const visible = items.slice(safePage * pageSize, (safePage + 1) * pageSize);
   const blocks = [
     { type: "heading", size: 2, text: kind === "authors" ? `✍️ စာရေးသူစာရင်း (${items.length} ဦး)` : `📚 စာအုပ်စာရင်း (${items.length} အုပ်)` },
@@ -3340,6 +3694,9 @@ function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize) {
       const details = `${number}. ${title}${row.author ? ` — ${row.author}` : ""}${row.category ? `\n🏷️ ${row.category}` : ""}`;
       blocks.push({ type: "paragraph", text: details });
       if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
+      if (shelf && row.id) {
+        blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }] });
+      }
     }
   });
   if (pageCount > 1) {
@@ -3348,10 +3705,13 @@ function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize) {
     if (safePage < pageCount - 1) buttons.push({ text: "ရှေ့ဆက် ➡️", callback_data: `catalog:${kind}:${safePage + 1}` });
     if (buttons.length) blocks.push({ type: "buttons", align: "center", buttons });
   }
+  if (shelf) {
+    blocks.push({ type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] });
+  }
   return { blocks, is_rtl: false };
 }
 
-async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = false, token = "", editMessageId = null, mention = "", introIndex = null, prefetchedRows = null, formatRequest = "", chatType = "private") {
+async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = false, token = "", editMessageId = null, mention = "", introIndex = null, prefetchedRows = null, formatRequest = "", chatType = "private", userId = null) {
   const rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
   if (!rows.length) {
     const name = `<b>${escapeHtml(query)}</b>`;
@@ -3375,11 +3735,15 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   const lines = [`<b>${greeting}${headline}</b>`, followUp];
   if (formatRequest === "pdf") lines.push(`\n${nextPdfNote(chatId)}`);
   lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+  const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
+    ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)) }
+    : null;
   const buttons = [];
   visible.forEach((row, index) => {
     const number = safePage * pageSize + index + 1;
     lines.push(`\n<b>${number}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}${row.category ? `\n🏷️ ${escapeHtml(row.category)}` : ""}`);
     if (row.link) buttons.push([{ text: `📖 ${`${number}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: row.link }]);
+    if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}` }]);
   });
   if (pageCount > 1) {
     const nav = [];
@@ -3387,9 +3751,10 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `search:${token}:${safePage + 1}` });
     buttons.push(nav);
   }
+  if (shelf) buttons.push([{ text: "🎲 နောက်တစ်အုပ်", callback_data: "menu:random" }, { text: "🏠 Menu", callback_data: "menu:home" }]);
   const payload = { ...cleanup, reply_markup: { inline_keyboard: buttons } };
   if (richSearchEnabled(env, chatType)) {
-    const richMessage = buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token);
+    const richMessage = buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf);
     try {
       return editMessageId
         ? await editRichMessage(env, chatId, editMessageId, richMessage)
@@ -3412,16 +3777,16 @@ async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speak
     recordPopularSearch(env, { chat: { is_direct_messages: speaker?.chatType === "channel_dm" }, from: speaker?.user }, query)
       .catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
   }
-  const sessionRows = rows.slice(0, MAX_BOOK_RESULTS).map((row) => ({ chat_id: row.chat_id, author: row.author, title: row.title, category: row.category || "", link: row.link }));
+  const sessionRows = rows.slice(0, MAX_BOOK_RESULTS).map((row) => ({ id: row.id ?? null, chat_id: row.chat_id, author: row.author, title: row.title, category: row.category || "", link: row.link }));
   const storedQuery = JSON.stringify({ query, exact, mention, introIndex, formatRequest, rows: sessionRows });
   searchSessionCache.set(token, storedQuery);
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
   env.DB.prepare("INSERT OR REPLACE INTO search_sessions(token,query,created_at) VALUES(?,?,?)")
     .bind(token, storedQuery, Math.floor(Date.now() / 1000)).run().catch((error) => console.log("Search session persistence skipped", error?.message || "unknown error"));
-  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, null, mention, introIndex, rows, formatRequest, speaker?.chatType || "private");
+  return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, null, mention, introIndex, rows, formatRequest, speaker?.chatType || "private", speaker?.user?.id || null);
 }
 
-async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null, chatType = "private") {
+async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null, chatType = "private", userId = null) {
   const pageSize = ["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE;
   let items;
   if (kind === "authors") {
@@ -3437,7 +3802,7 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
     }
     items = [...counts.values()];
   } else {
-    const rows = await env.DB.prepare("SELECT chat_id,title,author,category,link,is_review FROM books WHERE title<>'' ORDER BY title").all();
+    const rows = await env.DB.prepare("SELECT id,chat_id,title,author,category,link,is_review FROM books WHERE title<>'' ORDER BY title").all();
     items = (rows.results || []).filter((row) => !isReviewRecord(row));
   }
   const pageCount = Math.max(1, Math.ceil(items.length / pageSize));
@@ -3469,10 +3834,14 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
     if (safePage < pageCount - 1) navigation.push({ text: "ရှေ့ဆက် ➡️", callback_data: `catalog:${kind}:${safePage + 1}` });
     buttons.push(navigation);
   }
+  const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
+    ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)) }
+    : null;
+  if (shelf) buttons.push([{ text: "🏠 Menu", callback_data: "menu:home" }]);
   const payload = { ...cleanup, ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}) };
   if (richSearchEnabled(env, chatType)) {
     try {
-      const richMessage = buildRichCatalogPage(kind, items, safePage, pageCount, pageSize);
+      const richMessage = buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf);
       return editMessageId
         ? await editRichMessage(env, chatId, editMessageId, richMessage)
         : await sendRichMessage(env, chatId, richMessage, cleanup);
@@ -4190,6 +4559,9 @@ async function handleCommand(env, message) {
       return reply("Cloudflare Worker usage ကို အခု မစစ်နိုင်သေးပါ။ Metrics API token/permission ကို စစ်ပေးပါရှင်။");
     }
   }
+  if ((command === "/start" || command === "/menu") && message.chat?.is_direct_messages && channelMenuEnabled(env)) {
+    return sendChannelMenu(env, message);
+  }
   if (command === "/start" || command === "/help") {
     return reply(`<b>📚 စာအုပ်ရှာဖွေရေး Bot — အသုံးပြုနည်း</b>
 
@@ -4202,7 +4574,7 @@ async function handleCommand(env, message) {
 <code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
 <code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
 <code>/stats</code> — catalog အခြေအနေ
-<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ <code>/myrequests</code> — တောင်းထားတာတွေ ကြည့်/ပယ်ဖျက်ရန် (Channel Direct Message)
+<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ခလုတ်တွေ ပေါ်ပြီး စာအုပ်အမှတ်မထင်၊ ကိုယ့်စာအုပ်စင်၊ လူကြိုက်များစာအုပ်တွေကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။ စာအုပ်ရှာတွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပါတယ်။\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ <code>/myrequests</code> — တောင်းထားတာတွေ ကြည့်/ပယ်ဖျက်ရန် (Channel Direct Message)
 Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
 
 <b>🤖 AI အမေးအဖြေ</b>
@@ -4545,10 +4917,10 @@ Group ထဲမှာ ရိုးရိုးစကားဝိုင်းက�
     return reply(`Removed user: <code>${escapeHtml(target)}</code>`);
   }
   if (command === "/authors") {
-    return catalogPage(env, chatId, "authors", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
+    return catalogPage(env, chatId, "authors", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), message.from?.id || null);
   }
   if (command === "/books") {
-    return catalogPage(env, chatId, "books", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
+    return catalogPage(env, chatId, "books", 0, cleanup, null, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), message.from?.id || null);
   }
   if (command === "/category" || command === "/categories") {
     return categoryPage(env, chatId, cleanup, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
@@ -4617,7 +4989,7 @@ const KNOWN_BOT_COMMANDS = new Set([
   "/check",
   "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/teach", "/teachlist", "/teachdel", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
-  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/top", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff", "/missing", "/myrequests",
+  "/myid", "/gpid", "/id", "/reset", "/allow", "/authors", "/books", "/category", "/categories", "/stats", "/top", "/popular", "/premium", "/delpremium", "/unlimit", "/limit", "/settings", "/on", "/morningon", "/morningoff", "/missing", "/myrequests", "/menu",
 ]);
 
 function isKnownBotCommand(text) {
@@ -4682,6 +5054,9 @@ async function handleMessage(env, message) {
   }
   if (!message?.chat?.is_direct_messages) await Promise.all([rememberChat(env, message.chat), rememberUser(env, message.from)]);
   if (text.startsWith("/") && !slashAiQuery) return handleCommand(env, message);
+  if (message?.chat?.is_direct_messages && !message.sender_chat && channelMenuEnabled(env) && isChannelMenuGreeting(text)) {
+    return sendChannelMenu(env, message);
+  }
   if (isGroup && await autoBanForeignScriptMessage(env, message)) return;
   if (isGroup) await recordGroupMemberActivity(env, message);
   const replyTarget = message.reply_to_message;
@@ -4758,6 +5133,8 @@ async function handleMessage(env, message) {
 }
 
 async function handleCallback(env, query) {
+  const shelfMenuParsed = parseShelfMenuCallback(query.data);
+  if (shelfMenuParsed && query.message) return handleShelfMenuCallback(env, query, shelfMenuParsed);
   telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
   const action = query.data;
   const message = query.message;
@@ -4938,10 +5315,10 @@ async function handleCallback(env, query) {
       exact = stored.startsWith("__exact__");
       query = stored.replace(/^__(?:exact|fuzzy)__/, "");
     }
-    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
+    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), query.from?.id || null);
   }
   const catalogMatch = String(action || "").match(/^catalog:(authors|books):(\d+)$/);
-  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"));
+  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), query.from?.id || null);
 }
 
 export default {
