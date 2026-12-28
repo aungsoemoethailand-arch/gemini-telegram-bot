@@ -10,6 +10,7 @@ import { chunkHelpText, isAllowedChannelPost, isMeaningfulQuery, parseAdminHelpC
 import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForCommand, sanitizeErrorMessage, pruneCutoffSeconds, secretaryHourlyLimit, shouldSendErrorAlert } from "./opsBundle.js";
 import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
 import { MISSING_PROMPT_TTL_SECONDS, SPAM_STRIKE_DECAY_SECONDS, callbackRateDecision, capSearchQuery, missingPromptExpired, missingRequestCapDecision, morningGreetingWindowOpen, parseMuteSecondsValidated } from "./yellowFixes.js";
+import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -3556,6 +3557,35 @@ async function sendChannelMenu(env, message, editMessageId = null) {
     : sendMessage(env, message.chat.id, text, payload);
 }
 
+// English-only search guidance (approved mockup): Rich card, HTML
+// fallback when Rich is off/fails. Menu button only in Channel DM and
+// only while the channel menu is enabled (its callback refuses otherwise).
+async function sendEnglishQueryGuidance(env, message, cleanup = {}) {
+  const channelDm = isChannelDirectMessage(message);
+  const showMenu = channelDm && channelMenuEnabled(env);
+  const blocks = [
+    { type: "heading", size: 2, text: ENGLISH_QUERY_GUIDANCE.heading },
+    { type: "paragraph", text: ENGLISH_QUERY_GUIDANCE.body },
+    { type: "paragraph", text: ENGLISH_QUERY_GUIDANCE.example },
+  ];
+  if (showMenu) {
+    blocks.push({ type: "buttons", align: "center", buttons: [{ text: ENGLISH_QUERY_GUIDANCE.menuButton, callback_data: "menu:home" }] });
+  }
+  if (richSearchEnabled(env, channelDm ? "channel_dm" : "private")) {
+    try {
+      return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, cleanup);
+    } catch (error) {
+      console.error("Rich English-query guidance failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const text = `<b>${ENGLISH_QUERY_GUIDANCE.heading}</b>\n\n${ENGLISH_QUERY_GUIDANCE.body}\n${ENGLISH_QUERY_GUIDANCE.example}`;
+  const payload = {
+    ...cleanup,
+    ...(showMenu ? { reply_markup: { inline_keyboard: [[{ text: ENGLISH_QUERY_GUIDANCE.menuButton, callback_data: "menu:home" }]] } } : {}),
+  };
+  return sendMessage(env, message.chat.id, text, payload);
+}
+
 // WoW Reader app-usage answer. Intent-matched (appHelp.js) because users
 // ask in many phrasings substring FAQ cannot catch. Always on like FAQ;
 // only the Channel DM menu button follows the channel_menu toggle.
@@ -5744,6 +5774,24 @@ async function handleMessage(env, message) {
   if (isAppHelpIntent(queryText, normalizeMyanmarInput) && (!isGroup || botMentioned)) {
     const exactRows = await searchExactBook(env, queryText).catch(() => []);
     if (!exactRows.length) return sendAppHelp(env, message, "main", null, cleanup);
+  }
+  // English-only search (Channel DM / Bot DM): guidance to search in
+  // Myanmar INSTEAD of the no-result card, so users do not walk away
+  // remembering only "not found". No quota, no popular recording, no
+  // missing-book prompt. FAQ/app-help/greetings already handled above;
+  // a genuinely English catalog title/author still wins via exact match.
+  if (!isGroup && isEnglishOnlySearchQuery(queryText)) {
+    if (isBotDmMessage(message) && !botDmCatalogSearchEnabled(env)) {
+      return sendMessage(env, message.chat.id, botDmSearchRedirectText(), cleanup);
+    }
+    const naturalQuery = extractNaturalSearchQuery(queryText)?.query;
+    const exactRows = await searchExactBook(env, queryText).catch(() => []);
+    const naturalExactRows = !exactRows.length && naturalQuery && naturalQuery !== queryText
+      ? await searchExactBook(env, naturalQuery).catch(() => [])
+      : [];
+    if (!exactRows.length && !naturalExactRows.length) {
+      return sendEnglishQueryGuidance(env, message, cleanup);
+    }
   }
   if (isGroup) {
     if (!groupAiTrigger || !queryText) return null;
