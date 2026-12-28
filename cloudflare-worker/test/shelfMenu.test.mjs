@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  directMessagesTopicId,
+  isChannelDirectMessage,
   isChannelMenuGreeting,
   parseShelfMenuCallback,
   saveToggleLabel,
@@ -60,4 +62,45 @@ test("shelf paging clamps and slices 5 per page", () => {
 test("save toggle label reflects saved state", () => {
   assert.equal(saveToggleLabel(false), "❤️ သိမ်းထားမယ်");
   assert.equal(saveToggleLabel(true), "💔 စင်ကနေ ဖယ်မယ်");
+});
+
+test("Channel DM detection accepts bot callback message shapes", () => {
+  // Incoming user message in Channel DM.
+  assert.equal(isChannelDirectMessage({
+    chat: { id: -1001, type: "channel", is_direct_messages: true },
+    direct_messages_topic_id: 55,
+  }), true);
+  // Live bug shape: bot's own menu/search message sent as the channel, so
+  // sender_chat is present on callback_query.message. Must be accepted;
+  // the tapping user is query.from, checked separately.
+  assert.equal(isChannelDirectMessage({
+    chat: { id: -1001, type: "channel", is_direct_messages: true },
+    sender_chat: { id: -1001, type: "channel" },
+    direct_messages_topic_id: 55,
+  }), true);
+  // Topic-only shape: is_direct_messages omitted on the callback message.
+  assert.equal(isChannelDirectMessage({
+    chat: { id: -1001, type: "channel" },
+    sender_chat: { id: -1001, type: "channel" },
+    direct_messages_topic: { topic_id: 55 },
+  }), true);
+  assert.equal(directMessagesTopicId({ direct_messages_topic: { topic_id: 55 } }), 55);
+});
+
+test("Channel DM detection refuses group, Bot DM and channel posts", () => {
+  assert.equal(isChannelDirectMessage({ chat: { id: -1002, type: "supergroup" } }), false);
+  // Forum group thread id alone is not a direct-messages topic.
+  assert.equal(isChannelDirectMessage({
+    chat: { id: -1002, type: "supergroup" },
+    message_thread_id: 9,
+    sender_chat: { id: -1002, type: "supergroup" },
+  }), false);
+  assert.equal(isChannelDirectMessage({ chat: { id: 123, type: "private" } }), false);
+  // Plain channel post: sender_chat is the channel but no DM flag/topic.
+  assert.equal(isChannelDirectMessage({
+    chat: { id: -1001, type: "channel" },
+    sender_chat: { id: -1001, type: "channel" },
+  }), false);
+  assert.equal(isChannelDirectMessage(null), false);
+  assert.equal(isChannelDirectMessage({}), false);
 });

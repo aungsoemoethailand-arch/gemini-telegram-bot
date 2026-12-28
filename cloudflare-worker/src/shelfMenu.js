@@ -78,3 +78,22 @@ export function shelfPage(items, page = 0, pageSize = 5) {
 export function saveToggleLabel(saved) {
   return saved ? "💔 စင်ကနေ ဖယ်မယ်" : "❤️ သိမ်းထားမယ်";
 }
+
+// Channel Direct Message detection.
+//
+// Incoming user messages carry chat.is_direct_messages, but the bot's own
+// menu/search message inside Channel DM is sent as the channel, so the
+// callback_query.message for a button tap carries sender_chat (the channel)
+// and may omit chat.is_direct_messages while still carrying the direct
+// messages topic. sender_chat on that message must therefore never be used
+// to reject a Channel DM callback; the tapping user is query.from.
+// message_thread_id alone is NOT accepted (forum groups use it too).
+export function directMessagesTopicId(message) {
+  return message?.direct_messages_topic_id ?? message?.direct_messages_topic?.topic_id ?? null;
+}
+
+export function isChannelDirectMessage(message) {
+  if (!message?.chat) return false;
+  if (message.chat.is_direct_messages) return true;
+  return directMessagesTopicId(message) != null;
+}
