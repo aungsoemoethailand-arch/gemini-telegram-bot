@@ -1,0 +1,100 @@
+// Pure helpers for the missing-book request feature.
+// Kept dependency-free so they can be unit-tested with plain Node.
+
+export function missingCandidateKeys({ titleKey = "", authorKey = "", authorAliasKeys = [] } = {}) {
+  const keys = new Set();
+  const title = String(titleKey || "");
+  const author = String(authorKey || "");
+  if (title) keys.add(title);
+  if (author) keys.add(author);
+  if (title && author) {
+    keys.add(`${author}${title}`);
+    keys.add(`${title}${author}`);
+  }
+  for (const aliasKey of authorAliasKeys || []) {
+    const alias = String(aliasKey || "");
+    if (!alias) continue;
+    keys.add(alias);
+    if (title) {
+      keys.add(`${alias}${title}`);
+      keys.add(`${title}${alias}`);
+    }
+  }
+  return [...keys].filter(Boolean);
+}
+
+export function isExactMissingMatch(queryKey, candidateKeys) {
+  const key = String(queryKey || "");
+  if (!key) return false;
+  return (candidateKeys || []).includes(key);
+}
+
+export function groupMissingRequests(rows) {
+  const groups = new Map();
+  for (const row of rows || []) {
+    const queryKey = String(row?.query_key || "");
+    if (!queryKey) continue;
+    let group = groups.get(queryKey);
+    if (!group) {
+      group = {
+        queryKey,
+        queryText: String(row.query_text || ""),
+        userIds: new Set(),
+        totalRequests: 0,
+        lastRequestedAt: 0,
+      };
+      groups.set(queryKey, group);
+    }
+    if (row.user_id != null && String(row.user_id) !== "") group.userIds.add(String(row.user_id));
+    group.totalRequests += Math.max(1, Number(row.request_count || 1));
+    const last = Number(row.last_requested_at || 0);
+    if (last >= group.lastRequestedAt) {
+      group.lastRequestedAt = last;
+      if (row.query_text) group.queryText = String(row.query_text);
+    }
+  }
+  return [...groups.values()]
+    .map((group) => ({
+      queryKey: group.queryKey,
+      queryText: group.queryText,
+      distinctUsers: group.userIds.size,
+      totalRequests: group.totalRequests,
+      lastRequestedAt: group.lastRequestedAt,
+    }))
+    .sort((a, b) =>
+      b.distinctUsers - a.distinctUsers ||
+      b.lastRequestedAt - a.lastRequestedAt ||
+      b.totalRequests - a.totalRequests ||
+      a.queryText.localeCompare(b.queryText));
+}
+
+export function missingPermissionDecision({
+  isOwner = false,
+  chatKind = "other",
+  senderChatIsGroup = false,
+  isAnonymousAdmin = false,
+  groupStatus = "",
+  anyConnectedGroupAdmin = false,
+} = {}) {
+  // /missing is only for group chats and Bot DM — never Channel DM.
+  if (chatKind === "channel_dm") return false;
+  if (isOwner) return chatKind === "group" || chatKind === "private";
+  if (chatKind === "group") {
+    if (senderChatIsGroup || isAnonymousAdmin) return true;
+    return ["administrator", "creator"].includes(String(groupStatus || ""));
+  }
+  if (chatKind === "private") return Boolean(anyConnectedGroupAdmin);
+  return false;
+}
+
+export function paginate(items, page = 0, pageSize = 5) {
+  const list = items || [];
+  const size = Math.max(1, Number(pageSize) || 5);
+  const pageCount = Math.max(1, Math.ceil(list.length / size));
+  const safePage = Math.max(0, Math.min(Number(page) || 0, pageCount - 1));
+  return {
+    page: safePage,
+    pageCount,
+    items: list.slice(safePage * size, (safePage + 1) * size),
+  };
+}
