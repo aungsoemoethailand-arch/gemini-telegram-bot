@@ -5,6 +5,7 @@ import {
   isChannelDirectMessage,
   isChannelMenuGreeting,
   parseShelfMenuCallback,
+  rankHeartBooks,
   saveToggleLabel,
   shelfPage,
 } from "../src/shelfMenu.js";
@@ -31,8 +32,12 @@ test("real searches and questions are never intercepted", () => {
 
 test("callback parsing covers menu, random, shelf, toggle, remove", () => {
   assert.deepEqual(parseShelfMenuCallback("menu:home"), { kind: "home" });
-  assert.deepEqual(parseShelfMenuCallback("menu:popular"), { kind: "popular", page: 0 });
-  assert.deepEqual(parseShelfMenuCallback("menu:popular:1"), { kind: "popular", page: 1 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular"), { kind: "popular", tab: "search", page: 0 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:1"), { kind: "popular", tab: "search", page: 1 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:s:1"), { kind: "popular", tab: "search", page: 1 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:h"), { kind: "popular", tab: "hearts", page: 0 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:h:0"), { kind: "popular", tab: "hearts", page: 0 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:h:1"), { kind: "popular", tab: "hearts", page: 1 });
   assert.deepEqual(parseShelfMenuCallback("menu:requests"), { kind: "requests", page: 0 });
   assert.deepEqual(parseShelfMenuCallback("menu:requests:2"), { kind: "requests", page: 2 });
   assert.deepEqual(parseShelfMenuCallback("menu:random"), { kind: "random", lastBookId: null });
@@ -46,12 +51,14 @@ test("callback parsing covers menu, random, shelf, toggle, remove", () => {
   // In-place re-render contexts: popular / catalog page / search session page.
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:p"), { kind: "toggle", bookId: 7, context: "p", contextValue: null });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:p1"), { kind: "toggle", bookId: 7, context: "p", contextValue: 1 });
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:h0"), { kind: "toggle", bookId: 7, context: "h", contextValue: 0 });
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:h1"), { kind: "toggle", bookId: 7, context: "h", contextValue: 1 });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:c2"), { kind: "toggle", bookId: 7, context: "c", contextValue: 2 });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:qabc123.1"), { kind: "toggle", bookId: 7, context: "q", contextValue: 1, contextToken: "abc123" });
 });
 
 test("unknown or malformed callbacks are rejected", () => {
-  for (const data of ["", "menu:", "menu:evil", "shelf:toggle:abc", "shelf:toggle:7:x1", "miss:req:abc", "search:tok:1"]) {
+  for (const data of ["", "menu:", "menu:evil", "menu:popular:x:1", "shelf:toggle:abc", "shelf:toggle:7:x1", "miss:req:abc", "search:tok:1"]) {
     assert.equal(parseShelfMenuCallback(data), null, data);
   }
 });
@@ -118,4 +125,18 @@ test("popular top-10 paginates 5 per page", () => {
   assert.deepEqual(shelfPage(items, 1).items, [6, 7, 8, 9, 10]);
   assert.equal(shelfPage(items, 1).pageCount, 2);
   assert.equal(shelfPage(items, 5).page, 1);
+});
+
+test("hearts ranking needs 3+ savers, orders by savers then latest save", () => {
+  const rows = [
+    { id: 1, save_users: 2, latest_saved_at: 999 },
+    { id: 2, save_users: 5, latest_saved_at: 100 },
+    { id: 3, save_users: 5, latest_saved_at: 200 },
+    { id: 4, save_users: 3, latest_saved_at: 300 },
+    { id: 5, save_users: 9, latest_saved_at: 50 },
+  ];
+  assert.deepEqual(rankHeartBooks(rows).map((r) => r.id), [5, 3, 2, 4]);
+  assert.deepEqual(rankHeartBooks(rows, 2).map((r) => r.id), [5, 3]);
+  assert.deepEqual(rankHeartBooks([]), []);
+  assert.deepEqual(rankHeartBooks(null), []);
 });

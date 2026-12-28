@@ -3,7 +3,7 @@ import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missin
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
-import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, saveToggleLabel, shelfPage } from "./shelfMenu.js";
+import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, rankHeartBooks, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp.js";
 
 const MAX_BOOK_RESULTS = 40;
@@ -3413,49 +3413,87 @@ async function sendShelfList(env, message, userId, page = 0, editMessageId = nul
     : sendMessage(env, message.chat.id, fallbackLines.join("\n"), payload);
 }
 
-async function sendPopularBooks(env, message, userId, editMessageId = null, page = 0) {
+function popularTabButtons() {
+  return [
+    { text: "🔥 ရှာအများဆုံး", callback_data: "menu:popular:s:0" },
+    { text: "❤️ လူကြိုက်အများဆုံး", callback_data: "menu:popular:h:0" },
+  ];
+}
+
+async function sendPopularBooks(env, message, userId, editMessageId = null, page = 0, tab = "search") {
   const extra = directMessageExtra(message);
-  const rows = await env.DB.prepare(
-    `SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users
-     FROM popular_searches s
-     LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key
-     WHERE s.scope='channel_dm'
-     GROUP BY s.scope,s.search_key,s.query_text,s.total_searches
-     HAVING COUNT(DISTINCT u.user_id) >= 5
-     ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10`
-  ).all();
-  const allPopular = rows.results || [];
+  const hearts = tab === "hearts";
+  let allPopular;
+  if (hearts) {
+    const rows = await env.DB.prepare(
+      `SELECT b.id,b.author,b.title,b.category,b.link,
+              COUNT(DISTINCT s.user_id) AS save_users,
+              MAX(s.created_at) AS latest_saved_at
+       FROM user_book_shelf s JOIN books b ON b.id=s.book_id
+       WHERE TRIM(b.title)<>'' AND TRIM(b.link)<>'' AND COALESCE(b.is_review,0)=0
+       GROUP BY b.id,b.author,b.title,b.category,b.link
+       HAVING COUNT(DISTINCT s.user_id) >= 3
+       ORDER BY save_users DESC,latest_saved_at DESC LIMIT 10`
+    ).all();
+    allPopular = rankHeartBooks(rows.results || []);
+  } else {
+    const rows = await env.DB.prepare(
+      `SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users
+       FROM popular_searches s
+       LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key
+       WHERE s.scope='channel_dm'
+       GROUP BY s.scope,s.search_key,s.query_text,s.total_searches
+       HAVING COUNT(DISTINCT u.user_id) >= 5
+       ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10`
+    ).all();
+    allPopular = rows.results || [];
+  }
   // 5 per page (top 10 total = 2 pages) so the card stays short.
   const { page: safePage, pageCount, items: popular } = shelfPage(allPopular, page, 5);
-  const blocks = [{ type: "heading", size: 2, text: "🔥 လူကြိုက်များစာအုပ်များ" }];
-  const fallbackLines = ["🔥 <b>လူကြိုက်များစာအုပ်များ</b>"];
-  const fallbackButtons = [];
+  const heading = hearts ? "❤️ လူကြိုက်အများဆုံး စာအုပ်များ" : "🔥 လူကြိုက်များစာအုပ်များ";
+  const blocks = [
+    { type: "heading", size: 2, text: heading },
+    { type: "buttons", align: "center", buttons: popularTabButtons() },
+  ];
+  const fallbackLines = [hearts ? "❤️ <b>လူကြိုက်အများဆုံး စာအုပ်များ</b>" : "🔥 <b>လူကြိုက်များစာအုပ်များ</b>"];
+  const fallbackButtons = [popularTabButtons()];
   if (!allPopular.length) {
-    blocks.push({ type: "paragraph", text: "အနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။" });
-    fallbackLines.push("\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။");
+    const emptyText = hearts
+      ? "လူ ၃ ယောက်နဲ့အထက် သိမ်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။ သိမ်းထားတာ နည်းသေးပါတယ်။"
+      : "အနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များစာအုပ် မရှိသေးပါဘူးရှင်။";
+    blocks.push({ type: "paragraph", text: emptyText });
+    fallbackLines.push(`\n${emptyText}`);
     const randomButton = { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" };
     blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
     fallbackButtons.push([randomButton]);
   } else {
     blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
     fallbackLines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
-    const books = [];
-    for (const row of popular) {
-      const found = await searchBooks(env, row.query_text);
-      books.push(found.find((book) => book.title && book.link) || null);
+    let books;
+    if (hearts) {
+      books = popular;
+    } else {
+      books = [];
+      for (const row of popular) {
+        const found = await searchBooks(env, row.query_text);
+        books.push(found.find((book) => book.title && book.link) || null);
+      }
     }
     const saved = await savedBookIds(env, userId, books.map((book) => book?.id));
     popular.forEach((row, index) => {
       const book = books[index];
       const number = safePage * 5 + index + 1;
       const label = book ? `${book.title}${book.author ? ` — ${book.author}` : ""}` : row.query_text;
-      blocks.push({ type: "paragraph", text: `${number}. ${label}\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်` });
-      fallbackLines.push(`\n<b>${number}. ${escapeHtml(label)}</b>\n👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+      const countLine = hearts
+        ? `❤️ လူ ${Number(row.save_users || 0).toLocaleString()} ယောက် သိမ်းထားပါတယ်`
+        : `👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`;
+      blocks.push({ type: "paragraph", text: `${number}. ${label}\n${countLine}` });
+      fallbackLines.push(`\n<b>${number}. ${escapeHtml(label)}</b>\n${countLine}`);
       if (book?.link) {
         const readButton = { text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) };
         blocks.push({ type: "buttons", align: "left", buttons: [readButton] });
         fallbackButtons.push([readButton]);
-        const toggle = shelfToggleButton(book, saved.has(Number(book.id)), `p${safePage}`);
+        const toggle = shelfToggleButton(book, saved.has(Number(book.id)), `${hearts ? "h" : "p"}${safePage}`);
         if (toggle) {
           blocks.push({ type: "buttons", align: "left", buttons: [toggle] });
           fallbackButtons.push([toggle]);
@@ -3463,9 +3501,10 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
       }
     });
     if (pageCount > 1) {
+      const tabKey = hearts ? "h" : "s";
       const nav = [];
-      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:popular:${safePage - 1}` });
-      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:popular:${safePage + 1}` });
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:popular:${tabKey}:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:popular:${tabKey}:${safePage + 1}` });
       blocks.push({ type: "buttons", align: "center", buttons: nav });
       fallbackButtons.push(nav);
     }
@@ -3525,7 +3564,7 @@ async function handleShelfMenuCallback(env, query, parsed) {
   }
   if (parsed.kind === "popular") {
     await answer();
-    return sendPopularBooks(env, message, userId, editId, parsed.page || 0)
+    return sendPopularBooks(env, message, userId, editId, parsed.page || 0, parsed.tab || "search")
       .catch(() => null);
   }
   if (parsed.kind === "requests") {
@@ -3571,7 +3610,10 @@ async function handleShelfMenuCallback(env, query, parsed) {
       return sendShelfList(env, message, userId, parsed.contextValue || 0, editId).catch(() => null);
     }
     if (parsed.context === "p") {
-      return sendPopularBooks(env, message, userId, editId, parsed.contextValue || 0).catch(() => null);
+      return sendPopularBooks(env, message, userId, editId, parsed.contextValue || 0, "search").catch(() => null);
+    }
+    if (parsed.context === "h") {
+      return sendPopularBooks(env, message, userId, editId, parsed.contextValue || 0, "hearts").catch(() => null);
     }
     if (parsed.context === "c") {
       return catalogPage(env, message.chat.id, "books", parsed.contextValue || 0, {}, editId, "channel_dm", userId)

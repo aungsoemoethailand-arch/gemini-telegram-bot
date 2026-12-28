@@ -36,22 +36,27 @@ export function isChannelMenuGreeting(text) {
 //   menu:home
 //   menu:random[:lastBookId]
 //   menu:shelf[:page]
-//   menu:popular[:page]
+//   menu:popular[:page]            (legacy: search tab)
+//   menu:popular:s:<page>          (search tab)
+//   menu:popular:h:<page>          (hearts tab)
 //   menu:requests[:page]
-//   shelf:toggle:<bookId>[:r<bookId>|s<page>|p<page>|c<page>|q<token>.<page>]
+//   shelf:toggle:<bookId>[:r<bookId>|s<page>|p<page>|h<page>|c<page>|q<token>.<page>]
+//     p<page> = popular search tab (legacy), h<page> = popular hearts tab
 //     context for in-place re-render (random/shelf/popular/catalog/search)
 //   shelf:remove:<bookId>:<page>
 export function parseShelfMenuCallback(data) {
   const value = String(data || "");
   let match = value.match(/^menu:home$/);
   if (match) return { kind: "home" };
-  match = value.match(/^menu:(popular|requests)(?::(\d+))?$/);
-  if (match) return { kind: match[1], page: match[2] ? Number(match[2]) : 0 };
+  match = value.match(/^menu:popular(?::([sh]))?(?::(\d+))?$/);
+  if (match) return { kind: "popular", tab: match[1] === "h" ? "hearts" : "search", page: match[2] ? Number(match[2]) : 0 };
+  match = value.match(/^menu:requests(?::(\d+))?$/);
+  if (match) return { kind: "requests", page: match[1] ? Number(match[1]) : 0 };
   match = value.match(/^menu:random(?::(\d+))?$/);
   if (match) return { kind: "random", lastBookId: match[1] ? Number(match[1]) : null };
   match = value.match(/^menu:shelf(?::(\d+))?$/);
   if (match) return { kind: "shelf", page: match[1] ? Number(match[1]) : 0 };
-  match = value.match(/^shelf:toggle:(\d+)(?::([rscp])(\d+)|:(p)|:q([a-z0-9]+)\.(\d+))?$/);
+  match = value.match(/^shelf:toggle:(\d+)(?::([rscph])(\d+)|:(p)|:q([a-z0-9]+)\.(\d+))?$/);
   if (match) {
     return {
       kind: "toggle",
@@ -100,4 +105,16 @@ export function isChannelDirectMessage(message) {
   if (!message?.chat) return false;
   if (message.chat.is_direct_messages) return true;
   return directMessagesTopicId(message) != null;
+}
+
+// Hearts tab ranking: only books saved by at least 3 distinct users,
+// most savers first, ties broken by the most recent save. Top 10.
+export const HEARTS_MIN_SAVERS = 3;
+export function rankHeartBooks(rows, limit = 10) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter((row) => Number(row?.save_users || 0) >= HEARTS_MIN_SAVERS)
+    .sort((a, b) =>
+      Number(b.save_users || 0) - Number(a.save_users || 0) ||
+      Number(b.latest_saved_at || 0) - Number(a.latest_saved_at || 0))
+    .slice(0, Math.max(0, Number(limit) || 0));
 }
