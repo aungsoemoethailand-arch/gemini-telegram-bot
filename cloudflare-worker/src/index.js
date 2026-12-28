@@ -5,6 +5,7 @@ import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } fro
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
 import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, rankHeartBooks, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp.js";
+import { decideTelegramRetry } from "./telegramRetry.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -987,6 +988,9 @@ async function sendMorningGreetings(env) {
       await env.DB.prepare("DELETE FROM morning_greetings WHERE chat_id=? AND greeting_date=?").bind(group.chatId, clock.date).run();
       console.log("Morning greeting failed", group.chatId, error?.message || "unknown error");
     }
+    // Small spacing so a many-group greeting burst does not trip Telegram
+    // rate limits in the first place; 429 retry is the safety net.
+    await sleep(100);
   }
 }
 
@@ -1137,21 +1141,52 @@ function isReviewRecord(row) {
   return String(row?.chat_id || "") === "-2000000001" || hasReviewTag || hasReviewBody || missingBookMetadata || knownNonBookRecord;
 }
 
+// Single entry point for every Bot API call. Retries per telegramRetry.js:
+// 429 (request not executed) retries any method after retry_after;
+// transient 5xx/network retries idempotent methods only, so a send whose
+// outcome is ambiguous is never duplicated. Error shape for callers is
+// unchanged after retries are exhausted. Logs carry method/retry counts
+// only, never the token or body.
 async function telegram(env, method, body) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+  let totalWaitedMs = 0;
+  for (let attempt = 1; ; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    let response;
+    let payload;
+    try {
+      response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      payload = await response.json().catch(() => ({}));
+    } catch (error) {
+      const decision = decideTelegramRetry({ method, attempt, networkError: true, totalWaitedMs });
+      if (!decision.retry) throw error;
+      console.log("Telegram retry", method, "attempt", attempt, "network", "waitMs", decision.delayMs);
+      totalWaitedMs += decision.delayMs;
+      await sleep(decision.delayMs);
+      continue;
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (response.ok && payload.ok !== false) return payload;
+    const decision = decideTelegramRetry({
+      method,
+      attempt,
+      status: response.status,
+      errorCode: payload.error_code,
+      retryAfterSeconds: payload.parameters?.retry_after,
+      totalWaitedMs,
     });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok || payload.ok === false) throw new Error(`Telegram ${method} HTTP ${response.status}: ${payload.description || "unknown error"}`);
-    return payload;
-  } finally {
-    clearTimeout(timeout);
+    if (!decision.retry) {
+      throw new Error(`Telegram ${method} HTTP ${response.status}: ${payload.description || "unknown error"}`);
+    }
+    console.log("Telegram retry", method, "attempt", attempt, "status", response.status, "waitMs", decision.delayMs);
+    totalWaitedMs += decision.delayMs;
+    await sleep(decision.delayMs);
   }
 }
 
@@ -2386,8 +2421,31 @@ async function importChannelPost(env, post) {
   const text = post.text || post.caption || "";
   if (post.document?.file_name?.toLowerCase().endsWith(".csv")) {
     const file = await telegram(env, "getFile", { file_id: post.document.file_id });
-    const response = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.result.file_path}`);
-    const csv = await response.text();
+    // File download is a plain idempotent GET (the one Bot API call that
+    // cannot go through telegram()); retry 429/5xx/network the same way.
+    let csv = null;
+    let totalWaitedMs = 0;
+    for (let attempt = 1; csv === null; attempt += 1) {
+      try {
+        const response = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.result.file_path}`);
+        if (response.ok) {
+          csv = await response.text();
+          break;
+        }
+        const decision = decideTelegramRetry({ method: "getFile", attempt, status: response.status, totalWaitedMs });
+        if (!decision.retry) throw new Error(`Telegram file download HTTP ${response.status}`);
+        console.log("Telegram retry", "fileDownload", "attempt", attempt, "status", response.status, "waitMs", decision.delayMs);
+        totalWaitedMs += decision.delayMs;
+        await sleep(decision.delayMs);
+      } catch (error) {
+        if (csv !== null || /^Telegram file download/.test(error?.message || "")) throw error;
+        const decision = decideTelegramRetry({ method: "getFile", attempt, networkError: true, totalWaitedMs });
+        if (!decision.retry) throw error;
+        console.log("Telegram retry", "fileDownload", "attempt", attempt, "network", "waitMs", decision.delayMs);
+        totalWaitedMs += decision.delayMs;
+        await sleep(decision.delayMs);
+      }
+    }
     await importNewCatalogRecords(env, post, extractRecords(csv, messageLink(post.chat.id, post.message_id)), csv);
     return;
   }
@@ -2923,6 +2981,7 @@ async function notifyMissingForRecords(env, records) {
       if (!isExactMissingMatch(row.query_key, candidateKeys)) continue;
       if (await notifyMissingRequest(env, row, book)) notified += 1;
       if (notified >= 100) break;
+      await sleep(100);
     }
   }
   return notified;
@@ -2954,6 +3013,7 @@ async function sweepMissingRequests(env) {
     if (!book) continue;
     if (await notifyMissingRequest(env, row, book)) notified += 1;
     if (notified >= 50) break;
+    await sleep(100);
   }
   return notified;
 }

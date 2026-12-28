@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/missingRequests.test.mjs test/memberTags.test.mjs test/webhookSecret.test.mjs test/foreignScript.test.mjs test/shelfMenu.test.mjs test/appHelp.test.mjs"
+    "test": "node --test test/missingRequests.test.mjs test/memberTags.test.mjs test/webhookSecret.test.mjs test/foreignScript.test.mjs test/shelfMenu.test.mjs test/appHelp.test.mjs test/telegramRetry.test.mjs"
   },
   "keywords": [],
   "author": "",
