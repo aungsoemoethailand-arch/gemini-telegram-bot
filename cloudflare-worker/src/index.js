@@ -3,7 +3,7 @@ import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missin
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
-import { isChannelMenuGreeting, parseShelfMenuCallback, saveToggleLabel, shelfPage } from "./shelfMenu.js";
+import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -255,11 +255,11 @@ function normalize(value) {
 }
 
 function popularSearchScope(message) {
-  return message?.chat?.is_direct_messages ? "channel_dm" : null;
+  return isChannelDirectMessage(message) ? "channel_dm" : null;
 }
 
 function searchChatType(message) {
-  return message?.chat?.is_direct_messages ? "channel_dm" : (message?.chat?.type || "private");
+  return isChannelDirectMessage(message) ? "channel_dm" : (message?.chat?.type || "private");
 }
 
 function popularPeriodKeys(timestamp = Date.now()) {
@@ -466,15 +466,16 @@ function extractEpubRecord(post) {
   return { author, title, category, link: channelPostLink(post.chat, post.message_id) };
 }
 function isGroupMessage(message) {
-  return !message?.chat?.is_direct_messages && ["group", "supergroup"].includes(message?.chat?.type);
+  return !isChannelDirectMessage(message) && ["group", "supergroup"].includes(message?.chat?.type);
 }
 
 function isGroupChat(chat) {
   return !chat?.is_direct_messages && ["group", "supergroup"].includes(chat?.type);
 }
 function directMessageExtra(message) {
-  const topicId = message?.direct_messages_topic_id ?? message?.direct_messages_topic?.topic_id ?? message?.message_thread_id;
-  return message?.chat?.is_direct_messages && topicId != null ? { direct_messages_topic_id: topicId } : {};
+  if (!isChannelDirectMessage(message)) return {};
+  const topicId = directMessagesTopicId(message) ?? message?.message_thread_id;
+  return topicId != null ? { direct_messages_topic_id: topicId } : {};
 }
 function autoDeleteEnabled(env) {
   return runtimeSetting(env, "autodelete", env.AUTO_DELETE_ENABLED !== "false" && env.AUTO_DELETE_ENABLED !== "0");
@@ -2722,7 +2723,7 @@ async function sendMissingConfirmation(env, message, requestRow) {
 
 async function handleMissingRequestCallback(env, query, token) {
   const message = query.message;
-  if (!message?.chat?.is_direct_messages) {
+  if (!isChannelDirectMessage(message)) {
     const cleanup = isGroupMessage(message) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {};
     return sendMessage(env, message.chat.id,
       `စာအုပ်တောင်းထားတာကို Channel Direct Message မှာပဲ လက်ခံပါတယ်ရှင်။ ${CHANNEL_DM_URL} မှာ စာအုပ်နာမည် ရှာပြီး တောင်းထားပေးပါနော်။`,
@@ -3025,7 +3026,7 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
 
 async function handleMissingListCommand(env, message) {
   const cleanup = { ...missingListCleanup(env, message.chat), ...directMessageExtra(message) };
-  if (message.chat?.is_direct_messages) {
+  if (isChannelDirectMessage(message)) {
     return sendMessage(env, message.chat.id,
       "တောင်းထားတဲ့ စာအုပ်စာရင်းကို group ထဲမှာဖြစ်စေ Bot DM မှာဖြစ်စေ Bot owner / group admin ကပဲ စစ်နိုင်ပါတယ်ရှင်။",
       cleanup);
@@ -3041,7 +3042,7 @@ async function handleMissingListCommand(env, message) {
 
 async function handleMyRequestsCommand(env, message) {
   const cleanup = { ...missingListCleanup(env, message.chat), ...directMessageExtra(message) };
-  if (!message.chat?.is_direct_messages) {
+  if (!isChannelDirectMessage(message)) {
     const blocks = [
       { type: "heading", size: 2, text: "🔔 တောင်းထားတဲ့ စာအုပ်များ" },
       { type: "paragraph", text: "တောင်းထားတာတွေကို Channel Direct Message မှာပဲ ကြည့်ပြီး ပယ်ဖျက်နိုင်ပါတယ်ရှင်။" },
@@ -3344,7 +3345,7 @@ async function handleShelfMenuCallback(env, query, parsed) {
     ...(text ? { text } : {}),
   }).catch(() => {});
   await refreshRuntimeSettings(env).catch(() => {});
-  if (!message?.chat?.is_direct_messages || message.sender_chat || !query.from?.id || query.from.is_bot) {
+  if (!isChannelDirectMessage(message) || !query.from?.id || query.from.is_bot) {
     await answer("ဒီခလုတ်ကို Channel Direct Message မှာပဲ သုံးနိုင်ပါတယ်ရှင်။");
     return null;
   }
@@ -4559,7 +4560,7 @@ async function handleCommand(env, message) {
       return reply("Cloudflare Worker usage ကို အခု မစစ်နိုင်သေးပါ။ Metrics API token/permission ကို စစ်ပေးပါရှင်။");
     }
   }
-  if ((command === "/start" || command === "/menu") && message.chat?.is_direct_messages && channelMenuEnabled(env)) {
+  if ((command === "/start" || command === "/menu") && isChannelDirectMessage(message) && channelMenuEnabled(env)) {
     return sendChannelMenu(env, message);
   }
   if (command === "/start" || command === "/help") {
@@ -5054,7 +5055,7 @@ async function handleMessage(env, message) {
   }
   if (!message?.chat?.is_direct_messages) await Promise.all([rememberChat(env, message.chat), rememberUser(env, message.from)]);
   if (text.startsWith("/") && !slashAiQuery) return handleCommand(env, message);
-  if (message?.chat?.is_direct_messages && !message.sender_chat && channelMenuEnabled(env) && isChannelMenuGreeting(text)) {
+  if (isChannelDirectMessage(message) && channelMenuEnabled(env) && isChannelMenuGreeting(text)) {
     return sendChannelMenu(env, message);
   }
   if (isGroup && await autoBanForeignScriptMessage(env, message)) return;
@@ -5315,10 +5316,10 @@ async function handleCallback(env, query) {
       exact = stored.startsWith("__exact__");
       query = stored.replace(/^__(?:exact|fuzzy)__/, "");
     }
-    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), query.from?.id || null);
+    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, searchChatType(message), query.from?.id || null);
   }
   const catalogMatch = String(action || "").match(/^catalog:(authors|books):(\d+)$/);
-  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, message.chat?.is_direct_messages ? "channel_dm" : (message.chat?.type || "private"), query.from?.id || null);
+  if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, searchChatType(message), query.from?.id || null);
 }
 
 export default {
