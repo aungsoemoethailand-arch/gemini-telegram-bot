@@ -6,6 +6,7 @@ import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.j
 import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, rankHeartBooks, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp.js";
 import { decideTelegramRetry } from "./telegramRetry.js";
+import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForCommand, sanitizeErrorMessage, pruneCutoffSeconds, secretaryHourlyLimit, shouldSendErrorAlert } from "./opsBundle.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -42,6 +43,7 @@ const spamWordsSetup = new Map();
 const memberActivityBuffer = new Map();
 let runtimeSettingsLoadedAt = 0;
 let botIdentityCache = null;
+let secretaryLimitLogWindow = 0;
 let bookRowsCache = null;
 let bookSearchEntriesCache = null;
 let bookRowsCacheAt = 0;
@@ -532,6 +534,7 @@ const BOT_SETTING_DEFS = [
   ["foreign_script_filter", "🌐 Foreign-Script Spam Filter", "FOREIGN_SCRIPT_FILTER_ENABLED"],
   ["member_tags", "🏷️ Automatic Member Tags", "MEMBER_TAGS_ENABLED"],
   ["channel_menu", "❤️ Channel DM Menu + စာအုပ်စင်", "CHANNEL_MENU_ENABLED"],
+  ["missing_notify", "🔔 တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်", "MISSING_NOTIFY_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -580,6 +583,10 @@ function memberLevelCongratulations(tag) {
 
 function memberTagsEnabled(env) {
   return runtimeSetting(env, "member_tags", env.MEMBER_TAGS_ENABLED !== "false" && env.MEMBER_TAGS_ENABLED !== "0");
+}
+
+function missingNotifyEnabled(env) {
+  return runtimeSetting(env, "missing_notify", env.MISSING_NOTIFY_ENABLED !== "false" && env.MISSING_NOTIFY_ENABLED !== "0");
 }
 
 // Apply the earned tag in Telegram and record it as applied. Throws on failure
@@ -830,24 +837,61 @@ function channelEnglishSearchHint(query, chatType) {
   return "English လို ရေးထားတဲ့ စာအုပ်/စာရေးသူနာမည် မတွေ့ပါက မြန်မာလို ရေးပြီး ထပ်ရှာပေးပါနော်။";
 }
 
+function settingsChatType(message) {
+  return isGroupChat(message.chat) ? message.chat.type : "private";
+}
+
+// Rich-first settings surface with ordinary-button fallback only when Rich
+// is off or the Rich send/edit fails. Always edits in place when asked.
+async function sendSettingsSurface(env, message, { heading, paragraphs, buttonRows, edit = false }) {
+  const chatType = settingsChatType(message);
+  if (richSearchEnabled(env, chatType)) {
+    const blocks = [{ type: "heading", size: 2, text: heading }];
+    for (const text of paragraphs) blocks.push({ type: "paragraph", text });
+    for (const row of buttonRows) blocks.push({ type: "buttons", align: "center", buttons: row });
+    try {
+      return edit
+        ? await editRichMessage(env, message.chat.id, message.message_id, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, directMessageExtra(message));
+    } catch (error) {
+      console.error("Rich settings surface failed; using HTML fallback", error?.message || "unknown error");
+      if (edit) return null; // never duplicate on edit failure
+    }
+  }
+  const text = `<b>${escapeHtml(heading)}</b>\n\n${paragraphs.map((line) => escapeHtml(line)).join("\n\n")}`;
+  const extra = { ...directMessageExtra(message), reply_markup: { inline_keyboard: buttonRows } };
+  return edit ? editMessage(env, message.chat.id, message.message_id, text, extra) : sendMessage(env, message.chat.id, text, extra);
+}
+
 async function settingsMenu(env, message, edit = false) {
   await refreshRuntimeSettings(env);
-  const rows = BOT_SETTING_DEFS.map(([key, label, envKey]) => {
+  const buttonRows = BOT_SETTING_DEFS.map(([key, label, envKey]) => {
     const enabled = runtimeSetting(env, key, settingDefault(env, envKey));
     return [{ text: `${enabled ? "✅" : "❌"} ${label}`, callback_data: `setting:toggle:${key}` }];
   });
   const selectedQuota = nonMemberDailySearchLimit(env);
-  rows.push([1, 2, 5, 10, 20].map((value) => ({
+  buttonRows.push([1, 2, 5, 10, 20].map((value) => ({
     text: `${value === selectedQuota ? "✅ " : ""}${value} ကြိမ်/နေ့`,
     callback_data: `setting:quota:${value}`,
   })));
-  rows.push([{ text: "✏️ Channel DM မရှိကြောင်းစာသား ပြောင်းရန်", callback_data: "setting:channel_missing_text" }]);
+  const secretaryLimit = secretaryHourlyLimit(runtimeSettingsValues.get("secretary_hourly_limit"), env.SECRETARY_MAX_REPLIES_PER_HOUR);
+  buttonRows.push([10, 30, 60, 0].map((value) => ({
+    text: `${value === secretaryLimit ? "✅ " : ""}${value === 0 ? "အကန့်အသတ်မရှိ" : `${value} ကြိမ်/နာရီ`}`,
+    callback_data: `setting:secretary_limit:${value}`,
+  })));
+  buttonRows.push([{ text: "✏️ Channel DM မရှိကြောင်းစာသား ပြောင်းရန်", callback_data: "setting:channel_missing_text" }]);
   const spamWords = configuredSpamWords(env);
-  rows.push([{ text: `🚫 Spam Words (${spamWords.length}) ထည့်/ပြင်ရန်`, callback_data: "setting:spam_words" }]);
-  const text = `<b>⚙️ Bot Settings</b>\n\nအောက်က button တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်\n\n<b>👥 Non-member Daily Search Quota</b>\nလက်ရှိ: <b>${selectedQuota} ကြိမ်/နေ့</b>\nအပေါ်က ဂဏန်း button တွေထဲက ရွေးပြီး ပြောင်းနိုင်ပါတယ်။`;
-  const extra = { reply_markup: { inline_keyboard: rows } };
-  if (edit) return editMessage(env, message.chat.id, message.message_id, text, extra);
-  return sendMessage(env, message.chat.id, text, extra);
+  buttonRows.push([{ text: `🚫 Spam Words (${spamWords.length}) ထည့်/ပြင်ရန်`, callback_data: "setting:spam_words" }]);
+  return sendSettingsSurface(env, message, {
+    heading: "⚙️ Bot Settings",
+    paragraphs: [
+      "အောက်က ခလုတ်တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်",
+      `👥 Non-member Daily Search Quota — လက်ရှိ ${selectedQuota} ကြိမ်/နေ့ (ဂဏန်းခလုတ်တွေထဲက ရွေးပါ)`,
+      `🧑‍💼 Secretary Auto Reply — လက်ရှိ ${secretaryLimit === 0 ? "အကန့်အသတ်မရှိ" : `တစ်နာရီ ${secretaryLimit} ကြိမ်`} (အောက်က ခလုတ်တွေထဲက ရွေးပါ)`,
+    ],
+    buttonRows,
+    edit,
+  });
 }
 
 async function rememberUser(env, user) {
@@ -1439,8 +1483,9 @@ async function allowSecretaryReply(env, message) {
   const now = Math.floor(Date.now() / 1000);
   if (!connectionId || !chatId) return false;
   const minimumInterval = Math.max(5, Number(env.SECRETARY_MIN_REPLY_INTERVAL_SECONDS || 12));
-  const configuredHourlyLimit = Number(env.SECRETARY_MAX_REPLIES_PER_HOUR || 0);
-  const hourlyLimit = configuredHourlyLimit > 0 ? configuredHourlyLimit : 0;
+  // Per-chat hourly cap follows the same configured limit as the global
+  // one below (Settings selector > env > default 30; 0 = unlimited).
+  const hourlyLimit = secretaryHourlyLimit(runtimeSettingsValues.get("secretary_hourly_limit"), env.SECRETARY_MAX_REPLIES_PER_HOUR);
   const row = await env.DB.prepare(
     "SELECT window_started_at,last_replied_at,reply_count FROM secretary_rate_limits WHERE connection_id=? AND chat_id=?"
   ).bind(connectionId, chatId).first();
@@ -1452,6 +1497,25 @@ async function allowSecretaryReply(env, message) {
   }
   if (row && now - Number(row.last_replied_at || 0) < minimumInterval) return false;
   if (hourlyLimit > 0 && count >= hourlyLimit) return false;
+  // Global cap across all customers, claimed atomically in D1. Counted on
+  // reply-generation attempt (before the AI call), so a failed generation
+  // still consumes a slot -- this bounds AI quota drain worst-case.
+  if (hourlyLimit > 0) {
+    const claim = await env.DB.prepare(
+      `INSERT INTO secretary_global_rate(id,window_started_at,reply_count) VALUES(1,?,1)
+       ON CONFLICT(id) DO UPDATE SET
+         window_started_at=CASE WHEN excluded.window_started_at-window_started_at>=3600 THEN excluded.window_started_at ELSE window_started_at END,
+         reply_count=CASE WHEN excluded.window_started_at-window_started_at>=3600 THEN 1 ELSE reply_count+1 END
+       WHERE excluded.window_started_at-window_started_at>=3600 OR reply_count < ?`
+    ).bind(now, hourlyLimit).run();
+    if (Number(claim?.meta?.changes || 0) !== 1) {
+      if (secretaryLimitLogWindow !== Math.floor(now / 3600)) {
+        secretaryLimitLogWindow = Math.floor(now / 3600);
+        console.log("Secretary hourly limit reached; auto-reply paused this hour", hourlyLimit);
+      }
+      return false;
+    }
+  }
   await env.DB.prepare(
     `INSERT INTO secretary_rate_limits(connection_id,chat_id,window_started_at,last_replied_at,reply_count)
      VALUES(?,?,?,?,?)
@@ -2048,14 +2112,83 @@ async function checkWorkerUsageAlert(env) {
     await env.DB.prepare("INSERT INTO worker_usage_alerts(id,alert_day,alert_level,updated_at) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET alert_day=excluded.alert_day,alert_level=excluded.alert_level,updated_at=excluded.updated_at")
       .bind(day, level, Math.floor(Date.now() / 1000)).run();
   } catch (error) {
-    console.error("Worker usage alert check failed", error?.message || "unknown error");
+    await reportHandlerError(env, "cron:usageCheck", error);
   }
 }
 
+// Owner error alert: throttled in D1 (same signature max 1/hour, max
+// 10/day) so isolate restarts cannot spam. Never throws and never alerts
+// about its own failure. Message carries no secrets or user text.
+async function alertOwnerError(env, source, error) {
+  try {
+    const ownerId = adminId(env);
+    if (!ownerId) return;
+    const now = Math.floor(Date.now() / 1000);
+    const signature = errorAlertSignature(source, error);
+    const day = new Date(Date.now() + 6.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const [sigRow, dayRow] = await Promise.all([
+      env.DB.prepare("SELECT last_alert_at FROM owner_error_alerts WHERE signature=?").bind(signature).first(),
+      env.DB.prepare("SELECT alert_count FROM owner_error_alert_daily WHERE alert_day=?").bind(day).first(),
+    ]);
+    if (!shouldSendErrorAlert({
+      lastAlertAt: Number(sigRow?.last_alert_at || 0),
+      alertsToday: Number(dayRow?.alert_count || 0),
+      nowSeconds: now,
+    })) return;
+    // Claim the throttle slots before sending so concurrent failures of
+    // the same kind collapse into one alert.
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO owner_error_alerts(signature,last_alert_at) VALUES(?,?) ON CONFLICT(signature) DO UPDATE SET last_alert_at=excluded.last_alert_at")
+        .bind(signature, now),
+      env.DB.prepare("INSERT INTO owner_error_alert_daily(alert_day,alert_count) VALUES(?,1) ON CONFLICT(alert_day) DO UPDATE SET alert_count=alert_count+1")
+        .bind(day),
+    ]);
+    const myanmarTime = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Yangon", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+    }).format(new Date());
+    await sendMessage(env, ownerId,
+      `<b>⚠️ Bot Error Alert</b>\n\n📍 နေရာ: <code>${escapeHtml(String(source || "unknown"))}</code>\n🕐 မြန်မာအချိန်: ${escapeHtml(myanmarTime)}\n❌ ${escapeHtml(sanitizeErrorMessage(error))}\n\n<i>ဒီအမှားမျိုးကို တစ်နာရီအတွင်း ထပ်အသိမပေးပါ။</i>`);
+  } catch (alertError) {
+    console.error("Owner error alert failed", alertError?.message || "unknown error");
+  }
+}
+
+function reportHandlerError(env, source, error) {
+  console.error(source, error?.message || "unknown error");
+  return alertOwnerError(env, source, error);
+}
+
+// 90-day prune of log-like tables only (PRUNE_TABLES). Batched via rowid
+// sub-select; a missing legacy table is skipped, never fatal.
+// webhook_updates keeps its existing 2-day dedupe prune separately.
+async function pruneOldLogs(env) {
+  const cutoff = pruneCutoffSeconds(Math.floor(Date.now() / 1000));
+  const summary = {};
+  for (const { table, column } of PRUNE_TABLES) {
+    let deleted = 0;
+    try {
+      for (let batch = 0; batch < 4; batch += 1) {
+        const result = await env.DB.prepare(
+          `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${column} < ? LIMIT ${PRUNE_BATCH_LIMIT})`
+        ).bind(cutoff).run();
+        const changes = Number(result?.meta?.changes || 0);
+        deleted += changes;
+        if (changes < PRUNE_BATCH_LIMIT) break;
+      }
+    } catch (error) {
+      console.log("Prune skipped", table, error?.message || "unknown error");
+    }
+    if (deleted) summary[table] = deleted;
+  }
+  if (Object.keys(summary).length) console.log("Pruned old logs", JSON.stringify(summary));
+  return summary;
+}
+
 async function secretaryAutoReply(env, message) {
+  await refreshRuntimeSettings(env).catch(() => {});
   if (!secretaryEnabled(env) || !message?.business_connection_id || !message?.chat?.id || !message?.text) return;
   if (message.from?.is_bot || message.sender_business_bot) return;
-  console.log("Secretary business message received", message.chat.id, String(message.text).slice(0, 120));
+  console.log("Secretary business message received", message.chat.id, "chars", String(message.text).length);
   const connection = await env.DB.prepare(
     "SELECT user_id,can_reply,is_enabled FROM business_connections WHERE connection_id=?"
   ).bind(String(message.business_connection_id)).first();
@@ -2714,6 +2847,7 @@ async function createMissingPrompt(env, query) {
 // button itself (notifications only ever go to Channel DM); Bot DM gets a
 // Rich link button into Channel DM; groups get no request button.
 async function missingRequestRichButton(env, query, chatType, label = "🔔 ရလာရင် အကြောင်းကြားပါ") {
+  if (!missingNotifyEnabled(env)) return null;
   if (chatType === "channel_dm") {
     const token = await createMissingPrompt(env, query);
     return { text: label, callback_data: `miss:req:${token}` };
@@ -2732,7 +2866,9 @@ async function sendMissingNoResult(env, chatId, query, cleanup = {}, mention = "
   const bodyText = chatType === "channel_dm"
     ? channelMissingPlainText(env, query)
     : nextNoResult(chatId);
-  const hintText = chatType === "channel_dm"
+  const hintText = !missingNotifyEnabled(env)
+    ? "စာလုံးပေါင်းလေး ပြန်စစ်ပြီး ထပ်ရှာပေးပါနော်။"
+    : chatType === "channel_dm"
     ? "ဒီစာအုပ်ကို channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးစေချင်ရင် အောက်က ခလုတ်ကို နှိပ်ထားပေးပါရှင်။"
     : "မရှိသေးတဲ့စာအုပ်ကို တောင်းထားပြီး ရလာတဲ့အခါ အသိပေးခံချင်ရင် Channel Direct Message မှာ ရှာပြီး တောင်းထားပေးပါရှင်။";
   const blocks = [
@@ -2791,6 +2927,12 @@ async function sendMissingConfirmation(env, message, requestRow, editMessageId =
 
 async function handleMissingRequestCallback(env, query, token) {
   const message = query.message;
+  if (!missingNotifyEnabled(env)) {
+    await telegram(env, "answerCallbackQuery", { callback_query_id: query.id, text: "တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်ကို ခဏ ပိတ်ထားပါတယ်ရှင်။" }).catch(() => {});
+    return editMessage(env, message.chat.id, message.message_id,
+      "🔔 တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်ကို ခဏ ပိတ်ထားပါတယ်ရှင်။ နောက်မှ ပြန်ရှာပြီး တောင်းထားပေးပါနော်။",
+      { reply_markup: { inline_keyboard: [[{ text: "🏠 Menu", callback_data: "menu:home" }]] } }).catch(() => null);
+  }
   const answer = (text) => telegram(env, "answerCallbackQuery", {
     callback_query_id: query.id, ...(text ? { text } : {}),
   }).catch(() => {});
@@ -2967,6 +3109,7 @@ async function notifyMissingRequest(env, row, book) {
 }
 
 async function notifyMissingForRecords(env, records) {
+  if (!missingNotifyEnabled(env)) return 0; // pending stays pending; sweep notifies when back on
   let notified = 0;
   for (const book of records || []) {
     if (!book?.title || notified >= 100) continue;
@@ -2991,6 +3134,7 @@ async function notifyMissingForRecords(env, records) {
 // Covers failed notification sends and any import path that bypassed the
 // immediate notification. Fuzzy/near matches are never auto-notified.
 async function sweepMissingRequests(env) {
+  if (!missingNotifyEnabled(env)) return 0;
   const pending = await env.DB.prepare(
     `SELECT id,query_key,query_text,user_id,chat_id,topic_id FROM missing_book_requests
      WHERE status='pending' ORDER BY last_requested_at LIMIT 200`
@@ -4797,6 +4941,123 @@ async function enforceForwardPolicy(env, message) {
   return true;
 }
 
+
+const ADMIN_HELP_TEXT = `<b>📚 စာအုပ်ရှာဖွေရေး Bot — အသုံးပြုနည်း</b>
+
+<b>🔎 စာအုပ်ရှာရန်</b>
+<code>/search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
+<code>/find စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
+စာရေးသူ၊ စာအုပ်နာမည်၊ category ကို တိုက်ရိုက်ပို့ပြီးလည်း ရှာနိုင်ပါတယ်။
+စာလုံးပေါင်းနည်းနည်းမှားရင် အနီးစပ်ဆုံးစာအုပ်ကို အတည်ပြုရန် ပြပေးပါမယ်။
+<code>/authors</code> — စာရေးသူစာရင်း (တစ်မျက်နှာ ၁၀ ယောက်)
+<code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
+<code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
+<code>/stats</code> — catalog အခြေအနေ
+<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ခလုတ်တွေ ပေါ်ပြီး စာအုပ်အမှတ်မထင်၊ ကိုယ့်စာအုပ်စင်၊ လူကြိုက်များစာအုပ်တွေကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။ စာအုပ်ရှာတွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပါတယ်။\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ တောင်းထားတာတွေကို Channel Direct Message Menu &gt; 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ ကြည့်/ပယ်ဖျက်နိုင်ပါတယ်။
+Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
+
+<b>🤖 AI အမေးအဖြေ</b>
+Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို့မဟုတ် message အစမှာ <code>/</code> ခံပြီး မေးမှ AI ဖြေပါမယ်။ Bot ရဲ့အဖြေကို reply လုပ်ပြီး ဆက်မေးနိုင်ပါတယ်။ Member တစ်ယောက်နဲ့တစ်ယောက် reply လုပ်တာကို bot မဝင်ဖြေပါ။
+Bot DM နဲ့ Channel Direct Message မှာ စာအုပ်ရှာမေးခွန်းမဟုတ်တဲ့ စာသားမေးခွန်းကို AI ဖြေပါမယ်။
+User တစ်ယောက်လျှင် တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ်။ Bot owner က အကန့်အသတ်မရှိပါ။
+Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်။ Bot DM search က အကန့်အသတ်မရှိပါ။
+Channel Direct Message နှင့် Bot DM search ကို တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် ကန့်သတ်ရန် <code>/searchquota on</code>၊ ပိတ်ရန် <code>/searchquota off</code>
+<code>/premium @username</code> သို့မဟုတ် <code>/premium Telegram_ID</code> — DM နှစ်မျိုးလုံးတွင် search unlimited ပေးရန်
+<code>/delpremium @username</code> သို့မဟုတ် <code>/delpremium Telegram_ID</code> — search premium ပြန်ဖြုတ်ရန်
+Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <code>/unlimit Telegram_ID</code> ဖြင့် user တချို့ကို unlimited ပြုလုပ်နိုင်ပြီး <code>/limit</code> ဖြင့် ပုံမှန် limit ပြန်ထားနိုင်ပါတယ်။
+ပုံ၊ video၊ file၊ voice၊ sticker များကို AI ဆီ မပို့ပါ။
+
+<b>💾 Offline အမေးအဖြေ (FAQ)</b>
+AI မလိုဘဲ သတ်မှတ်ထားတဲ့အဖြေကို ချက်ချင်းပြန်စေဖို့ သုံးပါတယ်။ FAQ အဖြေက Group၊ Bot DM၊ Channel DM အားလုံးမှာ အလုပ်လုပ်ပြီး ထည့်/ဖျက်ရန် owner private DM ကို သုံးပါ။
+<code>/faqadd မေးခွန်း | ပြန်ဖြေစေချင်တဲ့စာ</code>
+ဥပမာ — <code>/faqadd စာအုပ်ဖိုင်ရလား | ရပါတယ်ရှင်။ စာအုပ်နာမည်လေး ပြောပေးပါနော်။</code>
+<code>/teach မေးခွန်း | သင်ပေးလိုသောအဖြေ</code> — သင့်အဖြေပုံစံကို အတည်ပြုပြီး သင်ပေးရန်
+<code>/teachlist</code> — သင်ပေးထားသော Q&amp;A စာရင်း
+<code>/teachdel ID</code> — သင်ပေးထားသော Q&amp;A ဖျက်ရန်
+<code>/faqlist</code> — ထည့်ထားတဲ့ FAQ အားလုံးကြည့်ရန်
+<code>/faqdel ID</code> — FAQ ဖျက်ရန် (ဥပမာ <code>/faqdel 3</code>)
+<code>/faq</code> — <code>/faqadd</code> နဲ့ အတူတူ
+
+<b>📖 EPUB ဖတ်ရန်</b>
+Android ဖုန်းမှာ EPUB ကို download လုပ်ပြီး Wow Reader နဲ့ ဖတ်နိုင်ပါတယ်။ Channel Direct Message Menu ထဲက “📱 App အသုံးပြုနည်း” ခလုတ်နှိပ်ရင် ဒါမှမဟုတ် “app ဘယ်လိုသုံးရမလဲ” လို့ မေးရင် အသုံးပြုနည်း အဆင့်ဆင့် ပြပေးပါမယ်။
+<a href="https://play.google.com/store/apps/details?id=com.whisper.wowreader">📲 Wow Reader Download</a>
+
+<b>👤 Owner/Admin</b>
+<code>/myid</code> — ကိုယ့် Telegram ID ကြည့်ရန်
+<code>/id</code> — Member message ကို reply လုပ်ပြီး member ID ကြည့်ရန်
+<code>/gpid</code> — ဒီ group ရဲ့ Telegram ID ကြည့်ရန်
+<code>/aicheck</code> — Gemini/Groq/ChatGPT status စစ်ရန်
+<code>/workerlimit</code> — Cloudflare Worker ယနေ့ request limit/အသုံးပြုမှု စစ်ရန်
+<code>/refreshwebhook</code> — webhook refresh လုပ်ရန်
+<code>/add ID သို့မဟုတ် @username</code> — bot admin ထည့်ရန်
+<code>/add စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code> — စာအုပ်ထည့်ရန်
+<code>/admins</code> — bot admin စာရင်း
+<code>/usercount</code> / <code>/users</code> — user အရေအတွက်
+<code>/block ID သို့မဟုတ် @username</code> — Bot အသုံးပြုခွင့်ပိတ်ရန်
+<code>/unblock ID သို့မဟုတ် @username</code> — Bot block ပြန်ဖွင့်ရန်
+<code>/blocked</code> — Bot blocklist ကြည့်ရန်
+<code>/settings</code> — Bot Settings (Rich ခလုတ်များ)\n<code>/adminhelp</code> — ဒီ admin စာရင်း (owner သာ)\n<code>/missing</code> — မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်စာရင်း စစ်ရန် (Bot owner / group admin သာ၊ group နဲ့ Bot DM မှာ သုံးနိုင်ပါတယ်)\n<code>/connects</code> — Secretary connection စာရင်း
+<code>/merge နာမည်၁+နာမည်၂</code> — ကလောင်အမည်များ ချိတ်ရန်
+<code>/delete စာအုပ်နာမည်</code> — catalog စာအုပ်ဖျက်ရန်
+<code>/linkallow https://example.com</code> — group မှာ link domain ခွင့်ပြုရန်
+<code>/linkallows</code> — ခွင့်ပြုထားသော link domain စာရင်းကြည့်ရန်
+<code>/linkdel https://example.com</code> — ခွင့်ပြု link domain ဖျက်ရန်
+
+<b>📥 Channel မှ စာအုပ်အသစ်ထည့်ရန်</b>
+EPUB file သို့မဟုတ် သတ်မှတ်ထားတဲ့စာသား format ကို ချိတ်ထားတဲ့ channel မှာ တင်လိုက်ရုံနဲ့ catalog ထဲ အလိုအလျောက် ထည့်ပေးပါမယ်။ KFX ဖိုင်ကို မယူပါ။
+
+<b>🛡️ Group စီမံခန့်ခွဲမှု</b>
+Admin command များကို target member message ကို reply လုပ်ပြီး သုံးနိုင်ပါတယ်။
+<code>/ban</code>, <code>/kick</code>, <code>/mute 1h</code>
+သို့မဟုတ် <code>/ban @username</code>, <code>/mute @username 2h</code>
+<code>/rules</code> — group စည်းကမ်းကြည့်ရန်
+<code>/setrules စည်းကမ်းစာ</code> — စည်းကမ်းသတ်မှတ်ရန်
+<code>/clearrules</code> — စည်းကမ်းဖျက်ရန်
+<code>/report</code> — message ကို report လုပ်ရန်
+<code>/purge</code> — reply လုပ်ထားသော message များဖျက်ရန်
+<code>/check bot</code> — ဒီ Group ထဲရှိ bot စာရင်းကို စစ်ရန် (group admin/bot admin)
+<code>/ban</code>, <code>/unban</code>, <code>/kick</code>, <code>/remove</code>
+<code>/mute</code>, <code>/unmute</code>, <code>/warn</code>, <code>/unwarn</code>
+
+<b>🏷️ စာအုပ်အမျိုးအစား</b>
+EPUB file caption/filename: <code>စာအုပ်နာမည် - စာရေးသူ - အမျိုးအစား</code>
+Channel text: <code>စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code>
+အမျိုးအစားနဲ့ရှာရန်: <code>/search ဘာသာပြန်</code>
+
+<b>🔐 Personal Secretary Mode</b>
+Telegram Business account နဲ့ ချိတ်ထားတဲ့ customer chat များကို auto reply ပြန်ပေးနိုင်ပါတယ်။ Customer မေးခွန်းကို FAQ/AI နဲ့ auto reply ပြန်ပေးပါမယ်။ တစ်နာရီ အကြိမ်ကန့်သတ်ချက်ကို Settings မှာ ပြောင်းနိုင်ပါတယ်။
+
+Group ထဲမှာ ရိုးရိုးစကားဝိုင်းကို bot က မဖြေပါ။ စာရေးသူ၊ စာအုပ်နာမည်၊ category ကိုက်တာ သို့မဟုတ် bot ကို mention လုပ်ထားတာမှသာ reply ပြန်ပါတယ်။`;
+
+async function sendUserHelp(env, message, cleanup = {}) {
+  const chatType = searchChatType(message);
+  const paragraphs = [
+    "စာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည်ကို ဒီအတိုင်း ရေးပို့လိုက်ရုံနဲ့ ရှာပေးပါတယ်ရှင်။ စာလုံးပေါင်း နည်းနည်းမှားရင်လည်း အနီးစပ်ဆုံး ပြပေးပါမယ်။",
+    "Channel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ပေါ်လာပြီး 🎲 စာအုပ်အမှတ်မထင်၊ ❤️ ကိုယ့်စာအုပ်စင်၊ 🔥 လူကြိုက်များစာအုပ်များ၊ 🔔 တောင်းထားတဲ့စာအုပ်များ၊ 📱 App အသုံးပြုနည်း တို့ကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။",
+    "စာအုပ်တွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပြီး နောက်နေ့ ထပ်မရှာဘဲ စင်က ပြန်ဖွင့်နိုင်ပါတယ်။ မတွေ့တဲ့စာအုပ်ကို “🔔 ရလာရင် အကြောင်းကြားပါ” နဲ့ တောင်းထားနိုင်ပါတယ်။",
+    "EPUB ဖတ်ဖို့ “app ဘယ်လိုသုံးရမလဲ” လို့ မေးလိုက်ရင် အဆင့်ဆင့် ပြပေးပါမယ်။",
+  ];
+  const buttonRows = [];
+  if (chatType === "channel_dm" && channelMenuEnabled(env)) buttonRows.push([menuHomeButton()]);
+  buttonRows.push([
+    { text: "✍️ စာရေးသူများ", callback_data: "help_authors" },
+    { text: "📚 စာအုပ်များ", callback_data: "help_books" },
+  ]);
+  if (richSearchEnabled(env, chatType)) {
+    const blocks = [{ type: "heading", size: 2, text: "📚 အသုံးပြုနည်း" }];
+    for (const text of paragraphs) blocks.push({ type: "paragraph", text });
+    for (const row of buttonRows) blocks.push({ type: "buttons", align: "center", buttons: row });
+    try {
+      return await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, cleanup);
+    } catch (error) {
+      console.error("Rich user help failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  return sendMessage(env, message.chat.id,
+    `<b>📚 အသုံးပြုနည်း</b>\n\n${paragraphs.map((text) => escapeHtml(text)).join("\n\n")}`,
+    { ...cleanup, reply_markup: { inline_keyboard: buttonRows } });
+}
+
 async function handleCommand(env, message) {
   const text = String(message.text || "").trim();
   const [rawCommand, ...args] = text.split(/\s+/);
@@ -4862,96 +5123,13 @@ async function handleCommand(env, message) {
   if ((command === "/start" || command === "/menu") && isChannelDirectMessage(message) && channelMenuEnabled(env)) {
     return sendChannelMenu(env, message);
   }
+  if (command === "/adminhelp") {
+    if (!(await isAdmin(env, message.from))) return reply("ဒီ command ကို Bot owner ပဲ သုံးနိုင်ပါတယ်ရှင်။");
+    if (message.chat.type !== "private") return reply("Admin စာရင်းကို Bot DM မှာပဲ ကြည့်ပေးပါရှင်။");
+    return reply(ADMIN_HELP_TEXT);
+  }
   if (command === "/start" || command === "/help") {
-    return reply(`<b>📚 စာအုပ်ရှာဖွေရေး Bot — အသုံးပြုနည်း</b>
-
-<b>🔎 စာအုပ်ရှာရန်</b>
-<code>/search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
-<code>/find စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ</code>
-စာရေးသူ၊ စာအုပ်နာမည်၊ category ကို တိုက်ရိုက်ပို့ပြီးလည်း ရှာနိုင်ပါတယ်။
-စာလုံးပေါင်းနည်းနည်းမှားရင် အနီးစပ်ဆုံးစာအုပ်ကို အတည်ပြုရန် ပြပေးပါမယ်။
-<code>/authors</code> — စာရေးသူစာရင်း (တစ်မျက်နှာ ၁၀ ယောက်)
-<code>/books</code> — စာအုပ်စာရင်း (တစ်မျက်နှာ ၁၀ အုပ်)
-<code>/category</code> — စာအုပ်အမျိုးအစားအလိုက် အရေအတွက်
-<code>/stats</code> — catalog အခြေအနေ
-<code>/top</code> — ဒီနေရာမှာ လူအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\nChannel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ခလုတ်တွေ ပေါ်ပြီး စာအုပ်အမှတ်မထင်၊ ကိုယ့်စာအုပ်စင်၊ လူကြိုက်များစာအုပ်တွေကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။ စာအုပ်ရှာတွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပါတယ်။\nChannel Direct Message မှာ စာအုပ်မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပြီး channel မှာ တင်လိုက်တဲ့အခါ အဲဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်။ တောင်းထားတာတွေကို Channel Direct Message Menu &gt; 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ ကြည့်/ပယ်ဖျက်နိုင်ပါတယ်။
-Bot DM catalog search ကို Settings မှာ ဖွင့်/ပိတ်နိုင်ပါတယ်။ ပိတ်ထားလျှင် Channel Direct Message — https://t.me/TheBookR?direct မှာ ရှာပါ။
-
-<b>🤖 AI အမေးအဖြေ</b>
-Group မှာ <code>@wowgeminiai_bot မေးခွန်း</code> သို့မဟုတ် message အစမှာ <code>/</code> ခံပြီး မေးမှ AI ဖြေပါမယ်။ Bot ရဲ့အဖြေကို reply လုပ်ပြီး ဆက်မေးနိုင်ပါတယ်။ Member တစ်ယောက်နဲ့တစ်ယောက် reply လုပ်တာကို bot မဝင်ဖြေပါ။
-Bot DM နဲ့ Channel Direct Message မှာ စာအုပ်ရှာမေးခွန်းမဟုတ်တဲ့ စာသားမေးခွန်းကို AI ဖြေပါမယ်။
-User တစ်ယောက်လျှင် တစ်နေ့ AI မေးခွန်း ၁၅ ကြိမ်။ Bot owner က အကန့်အသတ်မရှိပါ။
-Channel Direct Message မှာ စာအုပ်ရှာဖွေမှု တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ်။ Bot DM search က အကန့်အသတ်မရှိပါ။
-Channel Direct Message နှင့် Bot DM search ကို တစ်ယောက်လျှင် တစ်နေ့ ၁၀ ကြိမ် ကန့်သတ်ရန် <code>/searchquota on</code>၊ ပိတ်ရန် <code>/searchquota off</code>
-<code>/premium @username</code> သို့မဟုတ် <code>/premium Telegram_ID</code> — DM နှစ်မျိုးလုံးတွင် search unlimited ပေးရန်
-<code>/delpremium @username</code> သို့မဟုတ် <code>/delpremium Telegram_ID</code> — search premium ပြန်ဖြုတ်ရန်
-Owner သည် <code>/unlimit @username</code> သို့မဟုတ် <code>/unlimit Telegram_ID</code> ဖြင့် user တချို့ကို unlimited ပြုလုပ်နိုင်ပြီး <code>/limit</code> ဖြင့် ပုံမှန် limit ပြန်ထားနိုင်ပါတယ်။
-ပုံ၊ video၊ file၊ voice၊ sticker များကို AI ဆီ မပို့ပါ။
-
-<b>💾 Offline အမေးအဖြေ (FAQ)</b>
-AI မလိုဘဲ သတ်မှတ်ထားတဲ့အဖြေကို ချက်ချင်းပြန်စေဖို့ သုံးပါတယ်။ FAQ အဖြေက Group၊ Bot DM၊ Channel DM အားလုံးမှာ အလုပ်လုပ်ပြီး ထည့်/ဖျက်ရန် owner private DM ကို သုံးပါ။
-<code>/faqadd မေးခွန်း | ပြန်ဖြေစေချင်တဲ့စာ</code>
-ဥပမာ — <code>/faqadd စာအုပ်ဖိုင်ရလား | ရပါတယ်ရှင်။ စာအုပ်နာမည်လေး ပြောပေးပါနော်။</code>
-<code>/teach မေးခွန်း | သင်ပေးလိုသောအဖြေ</code> — သင့်အဖြေပုံစံကို အတည်ပြုပြီး သင်ပေးရန်
-<code>/teachlist</code> — သင်ပေးထားသော Q&amp;A စာရင်း
-<code>/teachdel ID</code> — သင်ပေးထားသော Q&amp;A ဖျက်ရန်
-<code>/faqlist</code> — ထည့်ထားတဲ့ FAQ အားလုံးကြည့်ရန်
-<code>/faqdel ID</code> — FAQ ဖျက်ရန် (ဥပမာ <code>/faqdel 3</code>)
-<code>/faq</code> — <code>/faqadd</code> နဲ့ အတူတူ
-
-<b>📖 EPUB ဖတ်ရန်</b>
-Android ဖုန်းမှာ EPUB ကို download လုပ်ပြီး Wow Reader နဲ့ ဖတ်နိုင်ပါတယ်။ Channel Direct Message Menu ထဲက “📱 App အသုံးပြုနည်း” ခလုတ်နှိပ်ရင် ဒါမှမဟုတ် “app ဘယ်လိုသုံးရမလဲ” လို့ မေးရင် အသုံးပြုနည်း အဆင့်ဆင့် ပြပေးပါမယ်။
-<a href="https://play.google.com/store/apps/details?id=com.whisper.wowreader">📲 Wow Reader Download</a>
-
-<b>👤 Owner/Admin</b>
-<code>/myid</code> — ကိုယ့် Telegram ID ကြည့်ရန်
-<code>/id</code> — Member message ကို reply လုပ်ပြီး member ID ကြည့်ရန်
-<code>/gpid</code> — ဒီ group ရဲ့ Telegram ID ကြည့်ရန်
-<code>/aicheck</code> — Gemini/Groq/ChatGPT status စစ်ရန်
-<code>/workerlimit</code> — Cloudflare Worker ယနေ့ request limit/အသုံးပြုမှု စစ်ရန်
-<code>/refreshwebhook</code> — webhook refresh လုပ်ရန်
-<code>/add ID သို့မဟုတ် @username</code> — bot admin ထည့်ရန်
-<code>/add စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code> — စာအုပ်ထည့်ရန်
-<code>/admins</code> — bot admin စာရင်း
-<code>/usercount</code> / <code>/users</code> — user အရေအတွက်
-<code>/block ID သို့မဟုတ် @username</code> — Bot အသုံးပြုခွင့်ပိတ်ရန်
-<code>/unblock ID သို့မဟုတ် @username</code> — Bot block ပြန်ဖွင့်ရန်
-<code>/blocked</code> — Bot blocklist ကြည့်ရန်
-<code>/missing</code> — မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်စာရင်း စစ်ရန် (Bot owner / group admin သာ၊ group နဲ့ Bot DM မှာ သုံးနိုင်ပါတယ်)\n<code>/connects</code> — Secretary connection စာရင်း
-<code>/merge နာမည်၁+နာမည်၂</code> — ကလောင်အမည်များ ချိတ်ရန်
-<code>/delete စာအုပ်နာမည်</code> — catalog စာအုပ်ဖျက်ရန်
-<code>/linkallow https://example.com</code> — group မှာ link domain ခွင့်ပြုရန်
-<code>/linkallows</code> — ခွင့်ပြုထားသော link domain စာရင်းကြည့်ရန်
-<code>/linkdel https://example.com</code> — ခွင့်ပြု link domain ဖျက်ရန်
-
-<b>📥 Channel မှ စာအုပ်အသစ်ထည့်ရန်</b>
-EPUB file သို့မဟုတ် သတ်မှတ်ထားတဲ့စာသား format ကို ချိတ်ထားတဲ့ channel မှာ တင်လိုက်ရုံနဲ့ catalog ထဲ အလိုအလျောက် ထည့်ပေးပါမယ်။ KFX ဖိုင်ကို မယူပါ။
-
-<b>🛡️ Group စီမံခန့်ခွဲမှု</b>
-Admin command များကို target member message ကို reply လုပ်ပြီး သုံးနိုင်ပါတယ်။
-<code>/ban</code>, <code>/kick</code>, <code>/mute 1h</code>
-သို့မဟုတ် <code>/ban @username</code>, <code>/mute @username 2h</code>
-<code>/rules</code> — group စည်းကမ်းကြည့်ရန်
-<code>/setrules စည်းကမ်းစာ</code> — စည်းကမ်းသတ်မှတ်ရန်
-<code>/clearrules</code> — စည်းကမ်းဖျက်ရန်
-<code>/report</code> — message ကို report လုပ်ရန်
-<code>/purge</code> — reply လုပ်ထားသော message များဖျက်ရန်
-<code>/check bot</code> — ဒီ Group ထဲရှိ bot စာရင်းကို စစ်ရန် (group admin/bot admin)
-<code>/ban</code>, <code>/unban</code>, <code>/kick</code>, <code>/remove</code>
-<code>/mute</code>, <code>/unmute</code>, <code>/warn</code>, <code>/unwarn</code>
-
-<b>🏷️ စာအုပ်အမျိုးအစား</b>
-EPUB file caption/filename: <code>စာအုပ်နာမည် - စာရေးသူ - အမျိုးအစား</code>
-Channel text: <code>စာရေးသူ - စာအုပ်နာမည် - အမျိုးအစား - စာအုပ်လင့်</code>
-အမျိုးအစားနဲ့ရှာရန်: <code>/search ဘာသာပြန်</code>
-
-<b>🔐 Personal Secretary Mode</b>
-Telegram Business account နဲ့ ချိတ်ထားတဲ့ customer chat များကို auto reply ပြန်ပေးနိုင်ပါတယ်။ စာအုပ်မေးရင် catalog ကို အရင်ရှာပြီး FAQ/AI ကို နောက်မှ သုံးပါမယ်။
-
-Group ထဲမှာ ရိုးရိုးစကားဝိုင်းကို bot က မဖြေပါ။ စာရေးသူ၊ စာအုပ်နာမည်၊ category ကိုက်တာ သို့မဟုတ် bot ကို mention လုပ်ထားတာမှသာ reply ပြန်ပါတယ်။`, { reply_markup: { inline_keyboard: [
-      [{ text: "🔎 စာအုပ်ရှာမယ်", callback_data: "help_search" }, { text: "✍️ စာရေးသူများ", callback_data: "help_authors" }],
-      [{ text: "📚 စာအုပ်များ", callback_data: "help_books" }, { text: "📊 အခြေအနေ", callback_data: "help_stats" }],
-    ] } });
+    return sendUserHelp(env, message, cleanup);
   }
   if (["/teach", "/teachlist", "/teachdel"].includes(command)) {
     if (message.chat.type !== "private" || !(await isAdmin(env, message.from))) return reply("ဒီ teaching command တွေကို owner admin က private Bot DM မှာပဲ သုံးနိုင်ပါတယ်။");
@@ -5285,7 +5463,7 @@ async function protectChannelDirectMessage(env, message) {
 }
 
 const KNOWN_BOT_COMMANDS = new Set([
-  "/start", "/help", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
+  "/start", "/help", "/adminhelp", "/rules", "/clearrules", "/report", "/purge", "/poll", "/ban", "/unban", "/kick", "/remove", "/mute", "/unmute",
   "/check",
   "/refreshwebhook", "/searchquota", "/searchlimit", "/aicheck", "/workerlimit", "/workerusage", "/faqadd", "/faq", "/faqdel", "/faqlist", "/teach", "/teachlist", "/teachdel", "/linkallows", "/linkdel",
   "/add", "/merge", "/del", "/delete", "/admins", "/users", "/blocked", "/block", "/unblock", "/search", "/find", "/connects", "/author",
@@ -5349,7 +5527,7 @@ async function handleMessage(env, message) {
   if (isGroup && await enforceSpamWordPolicy(env, message)) return;
   const slashAiQuery = isGroup && text.startsWith("/") && !isKnownBotCommand(text);
   if (message?.chat?.is_direct_messages) {
-    console.log("Channel direct message received", JSON.stringify({ chatId: message.chat.id, topicId: message.direct_messages_topic_id ?? message.direct_messages_topic?.topic_id ?? message.message_thread_id, text: text.slice(0, 120) }));
+    console.log("Channel direct message received", JSON.stringify({ chatId: message.chat.id, topicId: message.direct_messages_topic_id ?? message.direct_messages_topic?.topic_id ?? message.message_thread_id, chars: text.length }));
     telegram(env, "sendChatAction", { chat_id: message.chat.id, action: "typing", ...directMessageExtra(message) }).catch((error) => console.log("Channel DM typing skipped", error?.message || "unknown error"));
   }
   if (!message?.chat?.is_direct_messages) await Promise.all([rememberChat(env, message.chat), rememberUser(env, message.from)]);
@@ -5458,7 +5636,16 @@ async function handleCallback(env, query) {
     }
     spamWordsSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
     const current = configuredSpamWords(env).map((word) => word.display).join(", ");
-    return sendMessage(env, message.chat.id, `🚫 Group Spam Words ကို comma (,) ခြားပြီး ပို့ပါ။\n\nလက်ရှိစာရင်း: <code>${escapeHtml(current || "မရှိသေးပါ")}</code>\n\nဥပမာ — <code>မသင့်တော်သောစကား, spam word</code>\nစာရင်းဖျက်ရန် <code>clear</code> သို့မဟုတ် မပြောင်းတော့ပါက <code>/cancel</code> ပို့ပါ။`);
+    return sendSettingsSurface(env, message, {
+      heading: "🚫 Group Spam Words",
+      paragraphs: [
+        `စကားလုံးတွေကို comma (,) ခြားပြီး ပို့ပေးပါ။
+လက်ရှိစာရင်း: ${current || "မရှိသေးပါ"}`,
+        "ဥပမာ — မသင့်တော်သောစကား, spam word\nစာရင်းဖျက်ရန် clear၊ မပြောင်းတော့ပါက /cancel ပို့ပါ။",
+      ],
+      buttonRows: [[{ text: "⬅️ Settings ပြန်သွားမယ်", callback_data: "setting:back" }]],
+      edit: true,
+    });
   }
   if (action === "setting:channel_missing_text") {
     const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
@@ -5466,7 +5653,35 @@ async function handleCallback(env, query) {
       return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
     }
     channelMissingTextSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
-    return sendMessage(env, message.chat.id, "✏️ Channel DM မှာ စာအုပ်/စာရေးသူ မရှိကြောင်း ပြချင်တဲ့ စာသားကို ပို့ပေးပါ။\n\nစာအုပ်နာမည်ထည့်လိုပါက <code>{name}</code> ကို အသုံးပြုပါ။\nဥပမာ — <code>{name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။</code>\n\nမပြောင်းတော့ပါက <code>/cancel</code> ပို့ပါ။");
+    return sendSettingsSurface(env, message, {
+      heading: "✏️ Channel DM မရှိကြောင်းစာသား",
+      paragraphs: [
+        "Channel DM မှာ စာအုပ်/စာရေးသူ မရှိကြောင်း ပြချင်တဲ့ စာသားကို ပို့ပေးပါ။",
+        "စာအုပ်နာမည်ထည့်လိုပါက {name} ကို အသုံးပြုပါ။\nဥပမာ — {name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။\nမပြောင်းတော့ပါက /cancel ပို့ပါ။",
+      ],
+      buttonRows: [[{ text: "⬅️ Settings ပြန်သွားမယ်", callback_data: "setting:back" }]],
+      edit: true,
+    });
+  }
+  if (action === "setting:back") {
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    spamWordsSetup.delete(String(query.from.id));
+    channelMissingTextSetup.delete(String(query.from.id));
+    return settingsMenu(env, message, true);
+  }
+  const secretaryLimitMatch = String(action || "").match(/^setting:secretary_limit:(\d+)$/);
+  if (secretaryLimitMatch) {
+    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
+    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
+      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    }
+    const value = Number(secretaryLimitMatch[1]);
+    if (![10, 30, 60, 0].includes(value)) return settingsMenu(env, message, true);
+    await setRuntimeSettingValue(env, "secretary_hourly_limit", value, query.from.id);
+    return settingsMenu(env, message, true);
   }
   const quotaMatch = String(action || "").match(/^setting:quota:(\d+)$/);
   if (quotaMatch) {
@@ -5638,16 +5853,18 @@ export default {
     const morningRun = controller.cron === "30 0 * * *";
     const usageRun = controller.cron === "30 5 * * *";
     ctx.waitUntil((async () => {
-      await refreshRuntimeSettings(env, true);
+      const job = (name, promise) => (promise ? promise.catch((error) => reportHandlerError(env, `cron:${name}`, error)) : null);
+      await refreshRuntimeSettings(env, true).catch((error) => reportHandlerError(env, "cron:refreshSettings", error));
       await Promise.all([
-        ensureWebhook(env),
-        cleanupDue(env),
-        morningRun ? sendMorningGreetings(env) : null,
-        pruneWebhookUpdates(env),
-        syncPendingGitHub(env),
-        sweepMissingRequests(env).catch((error) => console.error("Missing request sweep failed", error?.message || "unknown error")),
-        sweepMemberTagReapply(env).catch((error) => console.error("Member tag sweep failed", error?.message || "unknown error")),
-        usageRun ? checkWorkerUsageAlert(env) : null,
+        job("ensureWebhook", ensureWebhook(env)),
+        job("cleanupDue", cleanupDue(env)),
+        job("morningGreeting", morningRun ? sendMorningGreetings(env) : null),
+        job("pruneWebhookUpdates", pruneWebhookUpdates(env)),
+        job("pruneOldLogs", pruneOldLogs(env)),
+        job("githubSync", syncPendingGitHub(env)),
+        job("missingSweep", sweepMissingRequests(env)),
+        job("memberTagSweep", sweepMemberTagReapply(env)),
+        job("usageCheck", usageRun ? checkWorkerUsageAlert(env) : null),
       ]);
     })());
   },
@@ -5688,27 +5905,27 @@ export default {
       const update = await request.json();
       if (!(await claimWebhookUpdate(env, update.update_id))) return new Response("OK");
       if (update.inline_query) {
-        ctx.waitUntil(handleInlineQuery(env, update.inline_query).catch((error) => console.error("Inline query handler failed", error?.message || "unknown error")));
+        ctx.waitUntil(handleInlineQuery(env, update.inline_query).catch((error) => reportHandlerError(env, "update:inline_query", error)));
       } else if (update.business_connection) {
-        ctx.waitUntil(handleBusinessConnection(env, update.business_connection).catch((error) => console.error("Business connection handler failed", error?.message || "unknown error")));
+        ctx.waitUntil(handleBusinessConnection(env, update.business_connection).catch((error) => reportHandlerError(env, "update:business_connection", error)));
       } else if (update.business_message || update.edited_business_message) {
         if (update.business_message) {
           const businessMessage = update.business_message;
           const handler = channelDirectMessageHasMedia(businessMessage)
             ? handleMessage(env, businessMessage)
             : secretaryAutoReply(env, businessMessage);
-          ctx.waitUntil(handler.catch((error) => console.error("Business message handler failed", error?.message || "unknown error")));
+          ctx.waitUntil(handler.catch((error) => reportHandlerError(env, "update:business_message", error)));
         }
       } else if (update.channel_post || update.edited_channel_post) {
         const channelPost = update.channel_post || update.edited_channel_post;
-        ctx.waitUntil(rememberChat(env, channelPost.chat));
-        ctx.waitUntil(importChannelPost(env, channelPost).catch((error) => console.error("Channel import failed", error?.message || "unknown error")));
+        ctx.waitUntil(rememberChat(env, channelPost.chat).catch((error) => reportHandlerError(env, "update:remember_chat", error)));
+        ctx.waitUntil(importChannelPost(env, channelPost).catch((error) => reportHandlerError(env, "update:channel_post", error)));
       } else if (update.callback_query) {
-        ctx.waitUntil(handleCallback(env, update.callback_query).catch((error) => console.error("Callback failed", error?.message || "unknown error")));
+        ctx.waitUntil(handleCallback(env, update.callback_query).catch((error) => reportHandlerError(env, "update:callback_query", error)));
       } else if (update.chat_member) {
-        ctx.waitUntil(membershipEvent(env, update, "member_status_changed").catch((error) => console.error("Chat member audit failed", error?.message || "unknown error")));
+        ctx.waitUntil(membershipEvent(env, update, "member_status_changed").catch((error) => reportHandlerError(env, "update:chat_member", error)));
       } else if (update.my_chat_member) {
-        ctx.waitUntil(membershipEvent(env, update, "bot_status_changed").catch((error) => console.error("Bot status audit failed", error?.message || "unknown error")));
+        ctx.waitUntil(membershipEvent(env, update, "bot_status_changed").catch((error) => reportHandlerError(env, "update:my_chat_member", error)));
       } else if (update.edited_message) {
         // Edits must not smuggle spam/foreign-script text past moderation.
         // Same message_id dedupes repeat edits of one message.
@@ -5720,7 +5937,7 @@ export default {
             if (await autoBanForeignScriptMessage(env, edited)) return;
           }
           await auditAction(env, edited, "message_edited", null, `message_id=${edited.message_id}`);
-        })().catch((error) => console.error("Edited message handling failed", error?.message || "unknown error")));
+        })().catch((error) => reportHandlerError(env, "update:edited_message", error)));
       } else if (update.message) {
         const message = update.message;
         ctx.waitUntil((async () => {
@@ -5735,11 +5952,12 @@ export default {
             }
             return serviceEvent(env, message);
           });
-        })().catch((error) => console.error("Message handling failed", error?.message || "unknown error")));
+        })().catch((error) => reportHandlerError(env, "update:message", error)));
       }
       return new Response("OK");
     } catch (error) {
-      console.error(error);
+      console.error("Fetch handler failed", error?.message || "unknown error");
+      ctx.waitUntil(alertOwnerError(env, "fetch", error));
       return new Response("OK");
     }
   },
