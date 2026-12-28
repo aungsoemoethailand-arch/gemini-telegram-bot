@@ -4,6 +4,7 @@ import { decideMemberTagAction, memberActivityTag, memberTagTransition } from ".
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
 import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, saveToggleLabel, shelfPage } from "./shelfMenu.js";
+import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -3187,6 +3188,7 @@ function channelMenuButtons() {
     { text: "❤️ ကျွန်တော့်စာအုပ်စင်", callback_data: "menu:shelf:0" },
     { text: "🔥 လူကြိုက်များစာအုပ်များ", callback_data: "menu:popular" },
     { text: "🔔 တောင်းထားတဲ့စာအုပ်များ", callback_data: "menu:requests" },
+    { text: "📱 App အသုံးပြုနည်း", callback_data: "menu:apphelp" },
   ];
 }
 
@@ -3215,6 +3217,64 @@ async function sendChannelMenu(env, message, editMessageId = null) {
   return editMessageId
     ? editMessage(env, message.chat.id, editMessageId, text, payload)
     : sendMessage(env, message.chat.id, text, payload);
+}
+
+// WoW Reader app-usage answer. Intent-matched (appHelp.js) because users
+// ask in many phrasings substring FAQ cannot catch. Always on like FAQ;
+// only the Channel DM menu button follows the channel_menu toggle.
+// Detail buttons edit the same message in place, never a duplicate.
+async function sendAppHelp(env, message, view = "main", editMessageId = null, cleanup = {}) {
+  const channelDm = isChannelDirectMessage(message);
+  const chatType = channelDm ? "channel_dm" : (message.chat?.type || "private");
+  const content = appHelpContent(view, { channelDm });
+  const extra = { ...directMessageExtra(message), ...cleanup };
+  const blocks = [
+    { type: "heading", size: 2, text: content.heading },
+    ...content.paragraphs.map((text) => ({ type: "paragraph", text })),
+    ...content.buttons.map((button) => ({ type: "buttons", align: "center", buttons: [button] })),
+  ];
+  if (richSearchEnabled(env, chatType)) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich app help failed; using HTML fallback", error?.message || "unknown error");
+      if (editMessageId) return null;
+    }
+  }
+  const text = `<b>${escapeHtml(content.heading)}</b>\n\n${content.paragraphs.map(escapeHtml).join("\n\n")}`;
+  const payload = { ...extra, reply_markup: { inline_keyboard: content.buttons.map((button) => [button]) } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, text, payload).catch(() => null)
+    : sendMessage(env, message.chat.id, text, payload);
+}
+
+async function handleAppHelpCallback(env, query, parsed) {
+  const message = query.message;
+  const answer = (text) => telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id,
+    ...(text ? { text } : {}),
+  }).catch(() => {});
+  await refreshRuntimeSettings(env).catch(() => {});
+  const channelDm = isChannelDirectMessage(message);
+  const allowedChat = channelDm || ["private", "group", "supergroup"].includes(message.chat?.type);
+  if (!allowedChat || !query.from?.id || query.from.is_bot) {
+    await answer();
+    return null;
+  }
+  // The menu button lives behind the channel_menu toggle; the typed
+  // intent answer and its detail buttons stay available like FAQ.
+  if (String(query.data || "") === "menu:apphelp" && !channelMenuEnabled(env)) {
+    await answer("ဒီ feature ကို ခဏ ပိတ်ထားပါတယ်ရှင်။");
+    return null;
+  }
+  if (await isBotUserBlocked(env, query.from)) {
+    await answer();
+    return null;
+  }
+  await answer();
+  return sendAppHelp(env, message, parsed.view, message.message_id).catch(() => null);
 }
 
 async function savedBookIds(env, userId, bookIds) {
@@ -4738,7 +4798,7 @@ AI မလိုဘဲ သတ်မှတ်ထားတဲ့အဖြေကိ�
 <code>/faq</code> — <code>/faqadd</code> နဲ့ အတူတူ
 
 <b>📖 EPUB ဖတ်ရန်</b>
-Android ဖုန်းမှာ EPUB ကို download လုပ်ပြီး Wow Reader နဲ့ ဖတ်နိုင်ပါတယ်။
+Android ဖုန်းမှာ EPUB ကို download လုပ်ပြီး Wow Reader နဲ့ ဖတ်နိုင်ပါတယ်။ Channel Direct Message Menu ထဲက “📱 App အသုံးပြုနည်း” ခလုတ်နှိပ်ရင် ဒါမှမဟုတ် “app ဘယ်လိုသုံးရမလဲ” လို့ မေးရင် အသုံးပြုနည်း အဆင့်ဆင့် ပြပေးပါမယ်။
 <a href="https://play.google.com/store/apps/details?id=com.whisper.wowreader">📲 Wow Reader Download</a>
 
 <b>👤 Owner/Admin</b>
@@ -5218,6 +5278,13 @@ async function handleMessage(env, message) {
   const faqAllowed = Boolean(faqAnswer && (!isGroup || botMentioned));
   if (isGroup && (groupAiTrigger || faqAllowed)) await sendTyping(env, message);
   if (faqAllowed) return sendFaqResponse(env, message, faqAnswer, cleanup);
+  // WoW Reader app-usage intent: many phrasings, answered like FAQ (no
+  // search quota, no popular recording). An exact catalog title/author
+  // match still wins so a real book search is never hijacked.
+  if (isAppHelpIntent(queryText, normalizeMyanmarInput) && (!isGroup || botMentioned)) {
+    const exactRows = await searchExactBook(env, queryText).catch(() => []);
+    if (!exactRows.length) return sendAppHelp(env, message, "main", null, cleanup);
+  }
   if (isGroup) {
     if (!groupAiTrigger || !queryText) return null;
     if (!runtimeSetting(env, "group_ai", env.GROUP_AI_ENABLED === "true")) return null;
@@ -5271,6 +5338,8 @@ async function handleMessage(env, message) {
 }
 
 async function handleCallback(env, query) {
+  const appHelpParsed = parseAppHelpCallback(query.data);
+  if (appHelpParsed && query.message) return handleAppHelpCallback(env, query, appHelpParsed);
   const shelfMenuParsed = parseShelfMenuCallback(query.data);
   if (shelfMenuParsed && query.message) return handleShelfMenuCallback(env, query, shelfMenuParsed);
   if (!/^(miss:|fuzzy:)/.test(String(query.data || ""))) {
