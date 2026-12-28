@@ -49,8 +49,9 @@ test("setup route rejects wrong secret and non-POST, allows exact secret", () =>
   );
 });
 
-test("update guard: open only while unconfigured, exact header afterwards", () => {
-  assert.equal(webhookUpdateAllowed({ expectedSecret: "", providedSecret: "" }), true);
+test("update guard: fail-closed while unconfigured, exact header afterwards", () => {
+  assert.equal(webhookUpdateAllowed({ expectedSecret: "", providedSecret: "" }), false);
+  assert.equal(webhookUpdateAllowed({ expectedSecret: undefined, providedSecret: SECRET }), false);
   assert.equal(webhookUpdateAllowed({ expectedSecret: SECRET, providedSecret: SECRET }), true);
   assert.equal(webhookUpdateAllowed({ expectedSecret: SECRET, providedSecret: "" }), false);
   assert.equal(webhookUpdateAllowed({ expectedSecret: SECRET, providedSecret: "spoofed" }), false);

@@ -28,10 +28,13 @@ export function webhookSetupDecision({ method, pathname, expectedSecret, provide
   return webhookSecretMatches(expectedSecret, providedSecret) ? "allow" : "reject";
 }
 
-// Whether an incoming Telegram update may be processed. When no secret is
-// configured the guard is off (legacy behaviour); once configured, only an
-// exact header match passes.
+// Whether an incoming Telegram update may be processed. FAIL CLOSED
+// (2026-12-29): if the secret is missing/lost, updates are rejected rather
+// than silently reopening spoofing; cron alerts the owner. Recovery: set
+// the TELEGRAM_SECRET_TOKEN secret again, then POST /setup-webhook-secret
+// with the secret in the X-Telegram-Bot-Api-Secret-Token header to
+// re-register it with Telegram. /health stays public status-only.
 export function webhookUpdateAllowed({ expectedSecret, providedSecret } = {}) {
-  if (!String(expectedSecret || "")) return true;
+  if (!String(expectedSecret || "")) return false;
   return webhookSecretMatches(expectedSecret, providedSecret);
 }

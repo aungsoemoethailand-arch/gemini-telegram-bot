@@ -9,6 +9,7 @@ import { decideTelegramRetry } from "./telegramRetry.js";
 import { chunkHelpText, isAllowedChannelPost, isMeaningfulQuery, parseAdminHelpCallback, removeCommandRoute, reportThrottleDecision, settingEnvDefault } from "./redFixes.js";
 import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForCommand, sanitizeErrorMessage, pruneCutoffSeconds, secretaryHourlyLimit, shouldSendErrorAlert } from "./opsBundle.js";
 import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
+import { MISSING_PROMPT_TTL_SECONDS, SPAM_STRIKE_DECAY_SECONDS, callbackRateDecision, capSearchQuery, missingPromptExpired, missingRequestCapDecision, morningGreetingWindowOpen, parseMuteSecondsValidated } from "./yellowFixes.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -1056,7 +1057,9 @@ function myanmarClock() {
 async function sendMorningGreetings(env) {
   if (!morningGreetingEnabled(env)) return;
   const clock = myanmarClock();
-  if (clock.hour !== 7 || clock.minute > 4) return;
+  // 07:00-07:30 window: a late cron still sends; the morning_greetings
+  // reservation row guarantees exactly once per group per day.
+  if (!morningGreetingWindowOpen(clock)) return;
   const groups = await connectedGroups(env);
   const dayNumber = Math.floor(Date.parse(`${clock.date}T00:00:00Z`) / 86400000);
   const greeting = MORNING_GREETING_TEXTS[((dayNumber % MORNING_GREETING_TEXTS.length) + MORNING_GREETING_TEXTS.length) % MORNING_GREETING_TEXTS.length];
@@ -1277,6 +1280,11 @@ async function telegram(env, method, body) {
 
 async function ensureWebhook(env) {
   if (env.ENABLE_WEBHOOK !== "true" || !env.TELEGRAM_BOT_TOKEN || !env.WORKER_URL) return;
+  // Fail closed: without the secret, registering would strip Telegram's
+  // secret_token and reopen spoofing. Skip; cron alerts the owner.
+  // Recovery: set TELEGRAM_SECRET_TOKEN secret, then POST
+  // /setup-webhook-secret with the secret header (see README).
+  if (!env.TELEGRAM_SECRET_TOKEN) { console.error("TELEGRAM_SECRET_TOKEN missing; webhook not re-registered"); return; }
   await telegram(env, "setWebhook", {
     url: env.WORKER_URL,
     secret_token: env.TELEGRAM_SECRET_TOKEN || undefined,
@@ -2266,6 +2274,18 @@ async function pruneOldLogs(env) {
     }
     if (deleted) summary[table] = deleted;
   }
+  // Missing-book prompt tokens expire after 30 days (buttons only;
+  // pending requests themselves are never pruned).
+  try {
+    const promptCutoff = Math.floor(Date.now() / 1000) - MISSING_PROMPT_TTL_SECONDS;
+    const result = await env.DB.prepare(
+      `DELETE FROM missing_book_request_prompts WHERE rowid IN (SELECT rowid FROM missing_book_request_prompts WHERE created_at < ? LIMIT ${PRUNE_BATCH_LIMIT})`
+    ).bind(promptCutoff).run();
+    const changes = Number(result?.meta?.changes || 0);
+    if (changes) summary.missing_book_request_prompts = changes;
+  } catch (error) {
+    console.log("Prune skipped", "missing_book_request_prompts", error?.message || "unknown error");
+  }
   if (Object.keys(summary).length) console.log("Pruned old logs", JSON.stringify(summary));
   return summary;
 }
@@ -2807,6 +2827,7 @@ async function loadBookSearchEntries(env) {
 }
 
 async function searchBooks(env, query) {
+  query = capSearchQuery(query);
   const needle = normalize(query);
   if (!isMeaningfulQuery(needle)) return [];
   await loadBookSearchEntries(env);
@@ -2853,6 +2874,7 @@ function similarityScore(left, right) {
 }
 
 async function findClosestBooks(env, query, limit = 3, minimumScore = null) {
+  query = capSearchQuery(query);
   await loadBookSearchEntries(env);
   const needle = normalize(query);
   if (needle.length < 3) return [];
@@ -3044,9 +3066,9 @@ async function handleMissingRequestCallback(env, query, token) {
       cleanup);
   }
   const prompt = await env.DB.prepare(
-    "SELECT query_key,query_text FROM missing_book_request_prompts WHERE token=?"
+    "SELECT query_key,query_text,created_at FROM missing_book_request_prompts WHERE token=?"
   ).bind(token).first();
-  if (!prompt?.query_key) {
+  if (!prompt?.query_key || missingPromptExpired(prompt.created_at, Math.floor(Date.now() / 1000))) {
     await answer("ဒီခလုတ် သက်တမ်းကုန်သွားပါပြီရှင်။");
     return editMessage(env, message.chat.id, message.message_id,
       "ဒီတောင်းဆိုမှု ခလုတ် သက်တမ်းကုန်သွားပါပြီရှင်။ စာအုပ်နာမည်ကို ပြန်ရေးရှာပြီး ထပ်တောင်းထားပေးပါနော်။",
@@ -3067,6 +3089,17 @@ async function handleMissingRequestCallback(env, query, token) {
     "SELECT id,status FROM missing_book_requests WHERE query_key=? AND user_id=?"
   ).bind(prompt.query_key, String(query.from.id)).first();
   const decision = missingRequestDecision(prior?.status);
+  if (decision !== "already-pending") {
+    const pendingRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM missing_book_requests WHERE user_id=? AND status='pending'"
+    ).bind(String(query.from.id)).first();
+    if (!missingRequestCapDecision({ pendingCount: Number(pendingRow?.n || 0), decision }).allowed) {
+      await answer("တောင်းထားတာ များနေပါပြီရှင်။");
+      return editMessage(env, message.chat.id, message.message_id,
+        "🔔 တောင်းထားတဲ့ စာအုပ် အခု ၂၀ အုပ် ပြည့်နေပါပြီရှင်။ Menu > 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ မလိုတာတွေ ပယ်ဖျက်ပြီးမှ ထပ်တောင်းထားပေးပါနော်။",
+        { reply_markup: { inline_keyboard: [[{ text: "🏠 Menu", callback_data: "menu:home" }]] } }).catch(() => null);
+    }
+  }
   if (decision === "already-pending") {
     // Double/repeat tap of the same prompt: refresh delivery target only.
     // request_count must never inflate from duplicate taps.
@@ -4002,6 +4035,7 @@ async function handleInlineQuery(env, inlineQuery) {
 }
 
 async function searchExactBook(env, query) {
+  query = capSearchQuery(query);
   const needle = normalize(query);
   if (!isMeaningfulQuery(needle)) return [];
   const categoryNeedle = categorySearchNeedle(query);
@@ -4657,12 +4691,8 @@ async function handleGuardianCommand(env, message, command, args, reply) {
   return false;
 }
 
-function parseMuteSeconds(value) {
-  const match = String(value || "1h").match(/^(\d+)(m|h|d)?$/i);
-  if (!match) return 3600;
-  const amount = Number(match[1]);
-  return Math.min(30 * 86400, amount * ({ m: 60, h: 3600, d: 86400 }[(match[2] || "m").toLowerCase()] || 60));
-}
+// /mute duration validation lives in yellowFixes.js
+// (parseMuteSecondsValidated): 0/negative/garbage rejected, max 30 days.
 
 function spamWordMatch(env, text) {
   const normalizedText = normalizeSpamWord(text);
@@ -4678,8 +4708,9 @@ async function enforceSpamWordPolicy(env, message) {
   if (!match) return false;
   try { await telegram(env, "deleteMessage", { chat_id: message.chat.id, message_id: message.message_id }); } catch (error) { console.log("Spam word message delete skipped", error?.message || "unknown error"); }
   const now = Math.floor(Date.now() / 1000);
-  await env.DB.prepare("INSERT INTO spam_word_violations(group_chat_id,user_id,count,last_violation) VALUES(?,?,1,?) ON CONFLICT(group_chat_id,user_id) DO UPDATE SET count=count+1,last_violation=excluded.last_violation")
-    .bind(message.chat.id, message.from.id, now).run();
+  // Strikes decay: >30 days since the last violation restarts at 1.
+  await env.DB.prepare("INSERT INTO spam_word_violations(group_chat_id,user_id,count,last_violation) VALUES(?,?,1,?) ON CONFLICT(group_chat_id,user_id) DO UPDATE SET count=CASE WHEN last_violation < ? THEN 1 ELSE count+1 END,last_violation=excluded.last_violation")
+    .bind(message.chat.id, message.from.id, now, now - SPAM_STRIKE_DECAY_SECONDS).run();
   const violation = await env.DB.prepare("SELECT count FROM spam_word_violations WHERE group_chat_id=? AND user_id=?").bind(message.chat.id, message.from.id).first();
   const count = Number(violation?.count || 1);
   const mention = userMention(message.from);
@@ -4772,7 +4803,8 @@ async function moderateMember(env, message, command, args) {
       await telegram(env, "banChatMember", { chat_id: message.chat.id, user_id: target, revoke_messages: true });
       await telegram(env, "unbanChatMember", { chat_id: message.chat.id, user_id: target, only_if_banned: true });
     } else if (command === "mute") {
-      const seconds = parseMuteSeconds(durationArg || "1h");
+      const seconds = parseMuteSecondsValidated(durationArg || "1h");
+      if (!seconds) { await sendMessage(env, message.chat.id, "သုံးပုံ: /mute 30m သို့မဟုတ် /mute 2h သို့မဟုတ် /mute 1d (အများဆုံး 30d)။ 0m နဲ့ အမြဲ mute လုပ်လို့ မရပါရှင်။"); return true; }
       await telegram(env, "restrictChatMember", { chat_id: message.chat.id, user_id: target, until_date: Math.floor(Date.now() / 1000) + seconds, use_independent_chat_permissions: true, permissions: { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false, can_change_info: false, can_invite_users: false, can_pin_messages: false } });
     } else if (command === "unmute") {
       await telegram(env, "restrictChatMember", { chat_id: message.chat.id, user_id: target, use_independent_chat_permissions: true, permissions: { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true, can_invite_users: true, can_pin_messages: true } });
@@ -5767,7 +5799,37 @@ async function handleMessage(env, message) {
   return sendSearch(env, message.chat.id, queryText, cleanup, false, { user: message.from, chatType: searchChatType(message) }, directRows);
 }
 
+const callbackTapWindows = new Map();
+const blockedCallbackCache = new Map();
+
 async function handleCallback(env, query) {
+  // Tap-flood guard first (no D1 work): 30 taps/rolling minute per user,
+  // owner exempt. Normal paging/toggling never reaches this.
+  const tapUserId = String(query.from?.id || "");
+  const isOwnerTap = Boolean(tapUserId && adminId(env) && tapUserId === String(adminId(env)));
+  if (tapUserId && !isOwnerTap) {
+    const decision = callbackRateDecision(callbackTapWindows.get(tapUserId), Date.now());
+    callbackTapWindows.set(tapUserId, decision.timestamps);
+    if (callbackTapWindows.size > 2000) callbackTapWindows.delete(callbackTapWindows.keys().next().value);
+    if (!decision.allowed) {
+      await telegram(env, "answerCallbackQuery", { callback_query_id: query.id, text: "ခဏလေး စောင့်ပေးပါရှင်၊ နှိပ်တာ မြန်နေပါတယ်။" }).catch(() => {});
+      return null;
+    }
+    // Blocked users get no callback service either (60s in-memory cache so
+    // normal taps do not add a D1 read every time).
+    const cachedBlocked = blockedCallbackCache.get(tapUserId);
+    let blocked;
+    if (cachedBlocked && Date.now() - cachedBlocked.at < 60000) blocked = cachedBlocked.blocked;
+    else {
+      blocked = await isBotUserBlocked(env, query.from).catch(() => false);
+      blockedCallbackCache.set(tapUserId, { blocked, at: Date.now() });
+      if (blockedCallbackCache.size > 2000) blockedCallbackCache.delete(blockedCallbackCache.keys().next().value);
+    }
+    if (blocked) {
+      await telegram(env, "answerCallbackQuery", { callback_query_id: query.id, text: "ဒီ Bot ကို အသုံးပြုခွင့် ပိတ်ထားပါတယ်ရှင်။" }).catch(() => {});
+      return null;
+    }
+  }
   const adminHelpPage = parseAdminHelpCallback(query.data);
   if (adminHelpPage !== null && query.message) {
     telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
@@ -5996,6 +6058,8 @@ export default {
       const job = (name, promise) => (promise ? promise.catch((error) => reportHandlerError(env, `cron:${name}`, error)) : null);
       await refreshRuntimeSettings(env, true).catch((error) => reportHandlerError(env, "cron:refreshSettings", error));
       await Promise.all([
+        job("webhookSecretCheck", env.TELEGRAM_SECRET_TOKEN ? null
+          : alertOwnerError(env, "webhook-secret-missing", new Error("TELEGRAM_SECRET_TOKEN is not set; webhook updates are being rejected (fail-closed). Set the secret, then POST /setup-webhook-secret."))),
         job("ensureWebhook", ensureWebhook(env)),
         job("cleanupDue", cleanupDue(env)),
         job("morningGreeting", morningRun ? sendMorningGreetings(env) : null),
