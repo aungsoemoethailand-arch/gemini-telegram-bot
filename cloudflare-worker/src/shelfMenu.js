@@ -38,7 +38,8 @@ export function isChannelMenuGreeting(text) {
 //   menu:shelf[:page]
 //   menu:popular
 //   menu:requests
-//   shelf:toggle:<bookId>[:r<bookId>|s<page>]  context for re-render
+//   shelf:toggle:<bookId>[:r<bookId>|s<page>|p|c<page>|q<token>.<page>]
+//     context for in-place re-render (random/shelf/popular/catalog/search)
 //   shelf:remove:<bookId>:<page>
 export function parseShelfMenuCallback(data) {
   const value = String(data || "");
@@ -48,13 +49,14 @@ export function parseShelfMenuCallback(data) {
   if (match) return { kind: "random", lastBookId: match[1] ? Number(match[1]) : null };
   match = value.match(/^menu:shelf(?::(\d+))?$/);
   if (match) return { kind: "shelf", page: match[1] ? Number(match[1]) : 0 };
-  match = value.match(/^shelf:toggle:(\d+)(?::([rs])(\d+))?$/);
+  match = value.match(/^shelf:toggle:(\d+)(?::([rsc])(\d+)|:(p)|:q([a-z0-9]+)\.(\d+))?$/);
   if (match) {
     return {
       kind: "toggle",
       bookId: Number(match[1]),
-      context: match[2] || "",
-      contextValue: match[3] ? Number(match[3]) : null,
+      context: match[2] || (match[4] ? "p" : match[5] ? "q" : ""),
+      contextValue: match[3] ? Number(match[3]) : match[6] ? Number(match[6]) : null,
+      ...(match[5] ? { contextToken: match[5] } : {}),
     };
   }
   match = value.match(/^shelf:remove:(\d+):(\d+)$/);

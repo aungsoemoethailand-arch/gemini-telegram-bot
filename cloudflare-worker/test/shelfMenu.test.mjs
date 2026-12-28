@@ -41,6 +41,10 @@ test("callback parsing covers menu, random, shelf, toggle, remove", () => {
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:r7"), { kind: "toggle", bookId: 7, context: "r", contextValue: 7 });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:s1"), { kind: "toggle", bookId: 7, context: "s", contextValue: 1 });
   assert.deepEqual(parseShelfMenuCallback("shelf:remove:7:1"), { kind: "remove", bookId: 7, page: 1 });
+  // In-place re-render contexts: popular / catalog page / search session page.
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:p"), { kind: "toggle", bookId: 7, context: "p", contextValue: null });
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:c2"), { kind: "toggle", bookId: 7, context: "c", contextValue: 2 });
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:qabc123.1"), { kind: "toggle", bookId: 7, context: "q", contextValue: 1, contextToken: "abc123" });
 });
 
 test("unknown or malformed callbacks are rejected", () => {

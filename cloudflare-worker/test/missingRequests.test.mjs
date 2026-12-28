@@ -4,6 +4,8 @@ import test from "node:test";
 import {
   groupMissingRequests,
   isExactMissingMatch,
+  missingConfirmationBlocks,
+  missingRequestDecision,
   missingCandidateKeys,
   missingPermissionDecision,
   paginate,
@@ -77,4 +79,24 @@ test("migration creates request + prompt tables idempotently with dedupe constra
   assert.match(sql, /UNIQUE\(query_key, user_id\)/);
   assert.match(sql, /CREATE TABLE IF NOT EXISTS missing_book_request_prompts/);
   assert.doesNotMatch(sql, /DROP|DELETE FROM/i);
+});
+
+test("repeat tap while pending is idempotent, re-request after cancel counts", () => {
+  assert.equal(missingRequestDecision(null), "create");
+  assert.equal(missingRequestDecision(undefined), "create");
+  assert.equal(missingRequestDecision("pending"), "already-pending");
+  assert.equal(missingRequestDecision("cancelled"), "reactivate");
+  assert.equal(missingRequestDecision("dismissed"), "reactivate");
+  assert.equal(missingRequestDecision("notified"), "reactivate");
+});
+
+test("confirmation blocks consume request button, keep cancel + Menu, no slash command", () => {
+  const blocks = missingConfirmationBlocks({ id: 9, query_text: "ဆန်းလွင်" });
+  const text = JSON.stringify(blocks);
+  assert.match(text, /တောင်းဆိုမှု မှတ်ထားပြီရှင်/);
+  assert.match(text, /Menu > 🔔 တောင်းထားတဲ့စာအုပ်များ/);
+  assert.doesNotMatch(text, /myrequests/);
+  assert.doesNotMatch(text, /miss:req/);
+  const callbacks = blocks.flatMap((b) => (b.buttons || []).map((x) => x.callback_data));
+  assert.deepEqual(callbacks, ["miss:cancel:9", "menu:home"]);
 });

@@ -98,3 +98,28 @@ export function paginate(items, page = 0, pageSize = 5) {
     items: list.slice(safePage * size, (safePage + 1) * size),
   };
 }
+
+// Idempotent missing-book request decision. A repeat/double tap of the same
+// 🔔 prompt while a request is already pending must not inflate
+// request_count; only a genuinely new request (none, or re-request after
+// cancel/dismiss/notify) counts.
+export function missingRequestDecision(existingStatus) {
+  if (!existingStatus) return "create";
+  if (existingStatus === "pending") return "already-pending";
+  return "reactivate";
+}
+
+// Confirmation shown by EDITING the tapped no-result/fuzzy message in place:
+// the 🔔 request button is consumed, cancel + Menu remain. Never tells users
+// to type a slash command.
+export function missingConfirmationBlocks(requestRow) {
+  return [
+    { type: "heading", size: 2, text: "🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်" },
+    {
+      type: "paragraph",
+      text: `“${requestRow.query_text}” ကို တောင်းဆိုထားတဲ့အဖြစ် မှတ်ထားပြီးပါပြီ။\n\nဒီစာအုပ်ကို channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။ တောင်းထားတာတွေကို Menu > 🔔 တောင်းထားတဲ့စာအုပ်များ ကနေ ကြည့်နိုင်ပြီး မလိုတော့ရင် ပယ်ဖျက်နိုင်ပါတယ်။`,
+    },
+    { type: "buttons", align: "center", buttons: [{ text: "❌ တောင်းဆိုမှု ပယ်ဖျက်မယ်", callback_data: `miss:cancel:${requestRow.id}` }] },
+    { type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] },
+  ];
+}
