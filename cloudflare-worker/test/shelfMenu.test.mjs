@@ -31,8 +31,10 @@ test("real searches and questions are never intercepted", () => {
 
 test("callback parsing covers menu, random, shelf, toggle, remove", () => {
   assert.deepEqual(parseShelfMenuCallback("menu:home"), { kind: "home" });
-  assert.deepEqual(parseShelfMenuCallback("menu:popular"), { kind: "popular" });
-  assert.deepEqual(parseShelfMenuCallback("menu:requests"), { kind: "requests" });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular"), { kind: "popular", page: 0 });
+  assert.deepEqual(parseShelfMenuCallback("menu:popular:1"), { kind: "popular", page: 1 });
+  assert.deepEqual(parseShelfMenuCallback("menu:requests"), { kind: "requests", page: 0 });
+  assert.deepEqual(parseShelfMenuCallback("menu:requests:2"), { kind: "requests", page: 2 });
   assert.deepEqual(parseShelfMenuCallback("menu:random"), { kind: "random", lastBookId: null });
   assert.deepEqual(parseShelfMenuCallback("menu:random:42"), { kind: "random", lastBookId: 42 });
   assert.deepEqual(parseShelfMenuCallback("menu:shelf"), { kind: "shelf", page: 0 });
@@ -43,6 +45,7 @@ test("callback parsing covers menu, random, shelf, toggle, remove", () => {
   assert.deepEqual(parseShelfMenuCallback("shelf:remove:7:1"), { kind: "remove", bookId: 7, page: 1 });
   // In-place re-render contexts: popular / catalog page / search session page.
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:p"), { kind: "toggle", bookId: 7, context: "p", contextValue: null });
+  assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:p1"), { kind: "toggle", bookId: 7, context: "p", contextValue: 1 });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:c2"), { kind: "toggle", bookId: 7, context: "c", contextValue: 2 });
   assert.deepEqual(parseShelfMenuCallback("shelf:toggle:7:qabc123.1"), { kind: "toggle", bookId: 7, context: "q", contextValue: 1, contextToken: "abc123" });
 });
@@ -107,4 +110,12 @@ test("Channel DM detection refuses group, Bot DM and channel posts", () => {
   }), false);
   assert.equal(isChannelDirectMessage(null), false);
   assert.equal(isChannelDirectMessage({}), false);
+});
+
+test("popular top-10 paginates 5 per page", () => {
+  const items = Array.from({ length: 10 }, (_, i) => i + 1);
+  assert.deepEqual(shelfPage(items, 0).items, [1, 2, 3, 4, 5]);
+  assert.deepEqual(shelfPage(items, 1).items, [6, 7, 8, 9, 10]);
+  assert.equal(shelfPage(items, 1).pageCount, 2);
+  assert.equal(shelfPage(items, 5).page, 1);
 });
