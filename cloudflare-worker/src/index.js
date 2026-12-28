@@ -8,6 +8,7 @@ import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp
 import { decideTelegramRetry } from "./telegramRetry.js";
 import { chunkHelpText, isAllowedChannelPost, isMeaningfulQuery, parseAdminHelpCallback, removeCommandRoute, reportThrottleDecision, settingEnvDefault } from "./redFixes.js";
 import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForCommand, sanitizeErrorMessage, pruneCutoffSeconds, secretaryHourlyLimit, shouldSendErrorAlert } from "./opsBundle.js";
+import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -537,19 +538,19 @@ function adminId(env) {
 }
 
 const BOT_SETTING_DEFS = [
-  ["dm_search", "🔎 Bot DM Catalog Search", "DM_SEARCH_ENABLED"],
-  ["search_quota", "🔢 Search Limit (Bot DM + Channel DM)", "SEARCH_QUOTA_ENABLED"],
-  ["morning", "🌅 Morning Greeting", "ENABLE_MORNING_GREETING"],
+  ["dm_search", "🔎 Bot DM ရှာခွင့်", "DM_SEARCH_ENABLED"],
+  ["search_quota", "🔢 Search Quota (Bot DM + Channel DM)", "SEARCH_QUOTA_ENABLED"],
+  ["morning", "🌅 မနက်နှုတ်ဆက်", "ENABLE_MORNING_GREETING"],
   ["group_ai", "🤖 Group AI", "GROUP_AI_ENABLED"],
   ["dm_ai", "💬 Bot DM AI", "DM_AI_ENABLED"],
   ["channel_ai", "📣 Channel DM AI", "CHANNEL_DM_AI_ENABLED"],
   ["rich", "✨ Rich Messages", "ENABLE_RICH_MESSAGES"],
   ["secretary", "🧑‍💼 Secretary Mode", "SECRETARY_MODE_ENABLED"],
   ["autodelete", "🧹 Auto Delete", "AUTO_DELETE_ENABLED"],
-  ["member_search_unlimited", "👥 Group Member Unlimited Search", "MEMBER_SEARCH_UNLIMITED"],
-  ["spam_filter", "🚫 Group Spam Word Moderation", "GROUP_SPAM_FILTER_ENABLED"],
-  ["foreign_script_filter", "🌐 Foreign-Script Spam Filter", "FOREIGN_SCRIPT_FILTER_ENABLED"],
-  ["member_tags", "🏷️ Automatic Member Tags", "MEMBER_TAGS_ENABLED"],
+  ["member_search_unlimited", "👥 Group Member အကန့်အသတ်မရှိ", "MEMBER_SEARCH_UNLIMITED"],
+  ["spam_filter", "🚫 Spam စကားလုံး စစ်ဆေးမှု", "GROUP_SPAM_FILTER_ENABLED"],
+  ["foreign_script_filter", "🌐 နိုင်ငံခြားစာ စစ်ဆေးမှု", "FOREIGN_SCRIPT_FILTER_ENABLED"],
+  ["member_tags", "🏷️ Member Tag အလိုအလျောက်", "MEMBER_TAGS_ENABLED"],
   ["channel_menu", "❤️ Channel DM Menu + စာအုပ်စင်", "CHANNEL_MENU_ENABLED"],
   ["missing_notify", "🔔 တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်", "MISSING_NOTIFY_ENABLED"],
   ["group_search", "👥 Group ထဲ စာအုပ်ရှာခွင့်", "GROUP_SEARCH_ENABLED"],
@@ -881,32 +882,54 @@ async function sendSettingsSurface(env, message, { heading, paragraphs, buttonRo
   return edit ? editMessage(env, message.chat.id, message.message_id, text, extra) : sendMessage(env, message.chat.id, text, extra);
 }
 
-async function settingsMenu(env, message, edit = false) {
+// Grouped Settings menu (approved mockup 2026-12-29): home lists the five
+// categories; each category page holds its toggles/selectors/editors and
+// re-renders in place on every tap.
+async function settingsMenu(env, message, edit = false, categoryId = null) {
   await refreshRuntimeSettings(env);
-  const buttonRows = BOT_SETTING_DEFS.map(([key, label, envKey]) => {
+  const category = categoryId ? settingsCategory(categoryId) : null;
+  if (!category) {
+    return sendSettingsSurface(env, message, {
+      heading: "⚙️ Bot Settings",
+      paragraphs: ["ပြင်ချင်တဲ့ အုပ်စုကို ရွေးပါရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်"],
+      buttonRows: SETTINGS_CATEGORIES.map((item) => [
+        { text: item.title, callback_data: `setting:cat:${item.id}` },
+      ]),
+      edit,
+    });
+  }
+  const defsByKey = new Map(BOT_SETTING_DEFS.map((definition) => [definition[0], definition]));
+  const buttonRows = category.keys.map((key) => {
+    const [, label, envKey] = defsByKey.get(key);
     const enabled = runtimeSetting(env, key, settingDefault(env, envKey));
     return [{ text: `${enabled ? "✅" : "❌"} ${label}`, callback_data: `setting:toggle:${key}` }];
   });
-  const selectedQuota = nonMemberDailySearchLimit(env);
-  buttonRows.push([1, 2, 5, 10, 20].map((value) => ({
-    text: `${value === selectedQuota ? "✅ " : ""}${value} ကြိမ်/နေ့`,
-    callback_data: `setting:quota:${value}`,
-  })));
-  const secretaryLimit = secretaryHourlyLimit(runtimeSettingsValues.get("secretary_hourly_limit"), env.SECRETARY_MAX_REPLIES_PER_HOUR);
-  buttonRows.push([10, 30, 60, 0].map((value) => ({
-    text: `${value === secretaryLimit ? "✅ " : ""}${value === 0 ? "အကန့်အသတ်မရှိ" : `${value} ကြိမ်/နာရီ`}`,
-    callback_data: `setting:secretary_limit:${value}`,
-  })));
-  buttonRows.push([{ text: "✏️ Channel DM မရှိကြောင်းစာသား ပြောင်းရန်", callback_data: "setting:channel_missing_text" }]);
-  const spamWords = configuredSpamWords(env);
-  buttonRows.push([{ text: `🚫 Spam Words (${spamWords.length}) ထည့်/ပြင်ရန်`, callback_data: "setting:spam_words" }]);
+  const paragraphs = ["ခလုတ်နှိပ်ပြီး အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။"];
+  if (category.id === "search") {
+    const selectedQuota = nonMemberDailySearchLimit(env);
+    paragraphs.push(`👥 Non-member တစ်နေ့ရှာခွင့် — လက်ရှိ ${selectedQuota} ကြိမ်/နေ့ (ဂဏန်းခလုတ်တွေထဲက ရွေးပါ)`);
+    buttonRows.push([1, 2, 5, 10, 20].map((value) => ({
+      text: `${value === selectedQuota ? "✅ " : ""}${value} ကြိမ်/နေ့`,
+      callback_data: `setting:quota:${value}`,
+    })));
+    buttonRows.push([{ text: "✏️ မရှိကြောင်းစာသား ပြင်ရန်", callback_data: "setting:channel_missing_text" }]);
+  }
+  if (category.id === "ai") {
+    const secretaryLimit = secretaryHourlyLimit(runtimeSettingsValues.get("secretary_hourly_limit"), env.SECRETARY_MAX_REPLIES_PER_HOUR);
+    paragraphs.push(`🧑‍💼 Secretary Auto Reply — လက်ရှိ ${secretaryLimit === 0 ? "အကန့်အသတ်မရှိ" : `တစ်နာရီ ${secretaryLimit} ကြိမ်`} (အောက်က ခလုတ်တွေထဲက ရွေးပါ)`);
+    buttonRows.push([10, 30, 60, 0].map((value) => ({
+      text: `${value === secretaryLimit ? "✅ " : ""}${value === 0 ? "အကန့်အသတ်မရှိ" : `${value} ကြိမ်/နာရီ`}`,
+      callback_data: `setting:secretary_limit:${value}`,
+    })));
+  }
+  if (category.id === "group") {
+    const spamWords = configuredSpamWords(env);
+    buttonRows.push([{ text: `✏️ Spam စကားလုံးများ ပြင်ရန် (${spamWords.length})`, callback_data: "setting:spam_words" }]);
+  }
+  buttonRows.push([{ text: "⬅️ Settings ပြန်သွားမယ်", callback_data: "setting:home" }]);
   return sendSettingsSurface(env, message, {
-    heading: "⚙️ Bot Settings",
-    paragraphs: [
-      "အောက်က ခလုတ်တွေကို နှိပ်ပြီး feature အဖွင့်/အပိတ် ပြောင်းနိုင်ပါတယ်ရှင်။\n✅ = ဖွင့်ထားသည်\n❌ = ပိတ်ထားသည်",
-      `👥 Non-member Daily Search Quota — လက်ရှိ ${selectedQuota} ကြိမ်/နေ့ (ဂဏန်းခလုတ်တွေထဲက ရွေးပါ)`,
-      `🧑‍💼 Secretary Auto Reply — လက်ရှိ ${secretaryLimit === 0 ? "အကန့်အသတ်မရှိ" : `တစ်နာရီ ${secretaryLimit} ကြိမ်`} (အောက်က ခလုတ်တွေထဲက ရွေးပါ)`,
-    ],
+    heading: category.title,
+    paragraphs,
     buttonRows,
     edit,
   });
@@ -5762,85 +5785,70 @@ async function handleCallback(env, query) {
   const message = query.message;
   if (!message) return;
   rememberChat(env, message.chat).catch(() => {});
-  if (action === "setting:spam_words") {
+  const settingsAction = parseSettingsCallback(action);
+  if (settingsAction) {
     const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
     if (!allowedChat || !(await isBotAdmin(env, query.from))) {
       return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
     }
-    spamWordsSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
-    const current = configuredSpamWords(env).map((word) => word.display).join(", ");
-    return sendSettingsSurface(env, message, {
-      heading: "🚫 Group Spam Words",
-      paragraphs: [
-        `စကားလုံးတွေကို comma (,) ခြားပြီး ပို့ပေးပါ။
+    if (settingsAction.kind === "home") {
+      spamWordsSetup.delete(String(query.from.id));
+      channelMissingTextSetup.delete(String(query.from.id));
+      return settingsMenu(env, message, true);
+    }
+    if (settingsAction.kind === "category") {
+      spamWordsSetup.delete(String(query.from.id));
+      channelMissingTextSetup.delete(String(query.from.id));
+      return settingsMenu(env, message, true, settingsAction.category);
+    }
+    if (settingsAction.kind === "spam_words") {
+      spamWordsSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
+      const current = configuredSpamWords(env).map((word) => word.display).join(", ");
+      return sendSettingsSurface(env, message, {
+        heading: "🚫 Spam စကားလုံးများ",
+        paragraphs: [
+          `စကားလုံးတွေကို comma (,) ခြားပြီး ပို့ပေးပါ။
 လက်ရှိစာရင်း: ${current || "မရှိသေးပါ"}`,
-        "ဥပမာ — မသင့်တော်သောစကား, spam word\nစာရင်းဖျက်ရန် clear၊ မပြောင်းတော့ပါက /cancel ပို့ပါ။",
-      ],
-      buttonRows: [[{ text: "⬅️ Settings ပြန်သွားမယ်", callback_data: "setting:back" }]],
-      edit: true,
-    });
-  }
-  if (action === "setting:channel_missing_text") {
-    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
-    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+          "ဥပမာ — မသင့်တော်သောစကား, spam word\nစာရင်းဖျက်ရန် clear၊ မပြောင်းတော့ပါက /cancel ပို့ပါ။",
+        ],
+        buttonRows: [[{ text: "⬅️ Group စီမံမှု ပြန်သွားမယ်", callback_data: "setting:cat:group" }]],
+        edit: true,
+      });
     }
-    channelMissingTextSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
-    return sendSettingsSurface(env, message, {
-      heading: "✏️ Channel DM မရှိကြောင်းစာသား",
-      paragraphs: [
-        "Channel DM မှာ စာအုပ်/စာရေးသူ မရှိကြောင်း ပြချင်တဲ့ စာသားကို ပို့ပေးပါ။",
-        "စာအုပ်နာမည်ထည့်လိုပါက {name} ကို အသုံးပြုပါ။\nဥပမာ — {name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။\nမပြောင်းတော့ပါက /cancel ပို့ပါ။",
-      ],
-      buttonRows: [[{ text: "⬅️ Settings ပြန်သွားမယ်", callback_data: "setting:back" }]],
-      edit: true,
-    });
-  }
-  if (action === "setting:back") {
-    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
-    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    if (settingsAction.kind === "channel_missing_text") {
+      channelMissingTextSetup.set(String(query.from.id), { chatId: String(message.chat.id), createdAt: Date.now() });
+      return sendSettingsSurface(env, message, {
+        heading: "✏️ မရှိကြောင်းစာသား",
+        paragraphs: [
+          "Channel DM မှာ စာအုပ်/စာရေးသူ မရှိကြောင်း ပြချင်တဲ့ စာသားကို ပို့ပေးပါ။",
+          "စာအုပ်နာမည်ထည့်လိုပါက {name} ကို အသုံးပြုပါ။\nဥပမာ — {name} သည် Channel တွင် မတင်ရသေးပါ။ မရှိပါ။\nမပြောင်းတော့ပါက /cancel ပို့ပါ။",
+        ],
+        buttonRows: [[{ text: "⬅️ စာအုပ်ရှာဖွေမှု ပြန်သွားမယ်", callback_data: "setting:cat:search" }]],
+        edit: true,
+      });
     }
-    spamWordsSetup.delete(String(query.from.id));
-    channelMissingTextSetup.delete(String(query.from.id));
-    return settingsMenu(env, message, true);
-  }
-  const secretaryLimitMatch = String(action || "").match(/^setting:secretary_limit:(\d+)$/);
-  if (secretaryLimitMatch) {
-    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
-    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    if (settingsAction.kind === "secretary_limit") {
+      if ([10, 30, 60, 0].includes(settingsAction.value)) {
+        await setRuntimeSettingValue(env, "secretary_hourly_limit", settingsAction.value, query.from.id);
+      }
+      return settingsMenu(env, message, true, "ai");
     }
-    const value = Number(secretaryLimitMatch[1]);
-    if (![10, 30, 60, 0].includes(value)) return settingsMenu(env, message, true);
-    await setRuntimeSettingValue(env, "secretary_hourly_limit", value, query.from.id);
-    return settingsMenu(env, message, true);
-  }
-  const quotaMatch = String(action || "").match(/^setting:quota:(\d+)$/);
-  if (quotaMatch) {
-    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
-    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    if (settingsAction.kind === "quota") {
+      if ([1, 2, 5, 10, 20].includes(settingsAction.value)) {
+        await setRuntimeSettingValue(env, "non_member_search_limit", settingsAction.value, query.from.id);
+      }
+      return settingsMenu(env, message, true, "search");
     }
-    const value = Number(quotaMatch[1]);
-    if (![1, 2, 5, 10, 20].includes(value)) return settingsMenu(env, message, true);
-    await setRuntimeSettingValue(env, "non_member_search_limit", value, query.from.id);
-    return settingsMenu(env, message, true);
-  }
-  const settingMatch = String(action || "").match(/^setting:toggle:([a-z_]+)$/);
-  if (settingMatch) {
-    const allowedChat = message.chat.type === "private" || isGroupChat(message.chat);
-    if (!allowedChat || !(await isBotAdmin(env, query.from))) {
-      return sendMessage(env, message.chat.id, "ဒီ Settings button ကို Bot owner သို့မဟုတ် Bot admin ပဲ အသုံးပြုနိုင်ပါတယ်။");
+    if (settingsAction.kind === "toggle") {
+      const definition = BOT_SETTING_DEFS.find(([key]) => key === settingsAction.key);
+      if (!definition) return settingsMenu(env, message, true);
+      await refreshRuntimeSettings(env);
+      const current = runtimeSetting(env, definition[0], settingDefault(env, definition[2]));
+      const next = !current;
+      await setRuntimeSetting(env, definition[0], next, query.from.id);
+      if (definition[0] === "spam_filter" && next) await env.DB.prepare("DELETE FROM spam_word_violations").run();
+      return settingsMenu(env, message, true, settingsAction.category);
     }
-    const definition = BOT_SETTING_DEFS.find(([key]) => key === settingMatch[1]);
-    if (!definition) return settingsMenu(env, message, true);
-    await refreshRuntimeSettings(env);
-    const current = runtimeSetting(env, definition[0], settingDefault(env, definition[2]));
-    const next = !current;
-    await setRuntimeSetting(env, definition[0], next, query.from.id);
-    if (definition[0] === "spam_filter" && next) await env.DB.prepare("DELETE FROM spam_word_violations").run();
-    return settingsMenu(env, message, true);
   }
   if (action === "help_search") return sendMessage(env, message.chat.id, "သုံးပုံ: /search စာအုပ်နာမည် သို့မဟုတ် စာရေးသူ");
   if (action === "help_authors") return handleCommand(env, { chat: message.chat, text: "/authors" });
