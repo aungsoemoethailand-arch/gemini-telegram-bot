@@ -1,0 +1,80 @@
+// Pure helpers for the Channel DM menu / My Shelf / random book feature.
+// Kept dependency-free so they can be unit-tested with plain Node.
+//
+// Users never type slash commands: every user-facing action here is a Rich
+// button tap in Channel Direct Message. Greeting detection is exact/short
+// only so real book searches and AI questions are never intercepted.
+
+const GREETINGS = new Set([
+  "မင်္ဂလာပါ",
+  "မင်္ဂလာပါရှင်",
+  "မင်္ဂလာပါခင်ဗျာ",
+  "မင်္ဂလာပါဗျ",
+  "ဟယ်လို",
+  "ဟိုင်း",
+  "hi",
+  "hello",
+  "hey",
+  "menu",
+  "မီနူး",
+  "start",
+  "/start",
+  "/menu",
+]);
+
+export function isChannelMenuGreeting(text) {
+  let value = String(text || "").trim().toLowerCase();
+  if (!value || value.length > 30) return false;
+  // "/start@wowgeminiai_bot" style command mentions.
+  value = value.replace(/^(\/[a-z]+)@\w+$/u, "$1");
+  // Trailing punctuation / emoji-only decoration.
+  value = value.replace(/[\s.!?။၊…🙏👋😊]+$/gu, "").trim();
+  return GREETINGS.has(value);
+}
+
+// Callback data shapes (all Channel DM only):
+//   menu:home
+//   menu:random[:lastBookId]
+//   menu:shelf[:page]
+//   menu:popular
+//   menu:requests
+//   shelf:toggle:<bookId>[:r<bookId>|s<page>]  context for re-render
+//   shelf:remove:<bookId>:<page>
+export function parseShelfMenuCallback(data) {
+  const value = String(data || "");
+  let match = value.match(/^menu:(home|popular|requests)$/);
+  if (match) return { kind: match[1] };
+  match = value.match(/^menu:random(?::(\d+))?$/);
+  if (match) return { kind: "random", lastBookId: match[1] ? Number(match[1]) : null };
+  match = value.match(/^menu:shelf(?::(\d+))?$/);
+  if (match) return { kind: "shelf", page: match[1] ? Number(match[1]) : 0 };
+  match = value.match(/^shelf:toggle:(\d+)(?::([rs])(\d+))?$/);
+  if (match) {
+    return {
+      kind: "toggle",
+      bookId: Number(match[1]),
+      context: match[2] || "",
+      contextValue: match[3] ? Number(match[3]) : null,
+    };
+  }
+  match = value.match(/^shelf:remove:(\d+):(\d+)$/);
+  if (match) return { kind: "remove", bookId: Number(match[1]), page: Number(match[2]) };
+  return null;
+}
+
+export function shelfPage(items, page = 0, pageSize = 5) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Math.max(1, Number(pageSize) || 5);
+  const pageCount = Math.max(1, Math.ceil(list.length / size));
+  const safePage = Math.max(0, Math.min(Number(page) || 0, pageCount - 1));
+  return {
+    page: safePage,
+    pageCount,
+    total: list.length,
+    items: list.slice(safePage * size, (safePage + 1) * size),
+  };
+}
+
+export function saveToggleLabel(saved) {
+  return saved ? "💔 စင်ကနေ ဖယ်မယ်" : "❤️ သိမ်းထားမယ်";
+}
