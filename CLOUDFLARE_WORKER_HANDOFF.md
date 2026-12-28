@@ -88,8 +88,28 @@ The following are secrets. Their values must never be written into this file, so
 - `GROQ_API_KEYS` (optional JSON/list form)
 - `CF_ANALYTICS_API_TOKEN` (used for Cloudflare GraphQL usage reporting)
 - `GITHUB_SYNC_TOKEN`
+- `CLOUDFLARE_API_TOKEN` — နောက် AI agent ၏ execution environment တွင် Cloudflare API access အတွက် အသုံးပြုရမည့် secret name
 
-The Cloudflare API token is supplied by the execution environment. Use the configured environment secret rather than copying a token into a file or command history. If a direct API call is needed, first confirm which account the token can access.
+### Cloudflare API access for the next AI agent
+
+နောက် AI agent သည် ဤ project နှင့်တူညီသော Manus execution environment ထဲတွင် အလုပ်လုပ်ပါက `CLOUDFLARE_API_TOKEN` secret ကို environment ကနေ အသုံးပြုရမည်။ Token တန်ဖိုးကို ဤ handoff ဖိုင်၊ source code၊ GitHub၊ command history သို့ မကူးပါနှင့်။ သီးခြား environment တစ်ခုတွင် အလုပ်လုပ်ပါက ထို environment ၏ secret store ထဲသို့ user က `CLOUDFLARE_API_TOKEN` အမည်ဖြင့် token ကို ကိုယ်တိုင်ထည့်ပေးရမည်။
+
+Token ကို မဖော်ပြဘဲ access စစ်ရန်:
+
+```bash
+test -n "$CLOUDFLARE_API_TOKEN" && echo "Cloudflare API token is available" || echo "Cloudflare API token is missing"
+npx wrangler whoami
+```
+
+Direct Cloudflare REST API လိုအပ်လျှင် `Authorization: Bearer $CLOUDFLARE_API_TOKEN` ကို အသုံးပြုပါ။ Token ကို `echo` မလုပ်ပါနှင့်။ လိုအပ်သော practical permissions များမှာ Worker deploy အတွက် **Account — Workers Scripts: Edit**၊ D1 migration/query အတွက် **Account — D1: Edit** ဖြစ်သည်။ Usage GraphQL စစ်ရန် `CF_ANALYTICS_API_TOKEN` သီးခြား secret တွင် **Account Analytics: Read** လိုအပ်နိုင်သည်။
+
+```bash
+curl -fsS "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/gemini-telegram-webhook/settings" \
+  -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+  -H "Content-Type: application/json"
+```
+
+The Cloudflare account ID is `dada945cdd3d75b02ec5b1d09b7e0a9d`. Before any write operation, confirm that the token belongs to this account and that the requested change is authorized. Prefer Wrangler for normal deploys and D1 migrations because it uses the project configuration.
 
 ## Safe inspection and deployment commands
 
