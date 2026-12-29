@@ -1,5 +1,5 @@
 import Rabbit from "rabbit-node";
-import { groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingConfirmationBlocks, missingPermissionDecision, missingRequestDecision, paginate } from "./missingRequests.js";
+import { formatMissingRequesters, groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingConfirmationBlocks, missingPermissionDecision, missingRequestDecision, paginate } from "./missingRequests.js";
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
@@ -3124,6 +3124,9 @@ async function handleMissingRequestCallback(env, query, token) {
   }
   const now = Math.floor(Date.now() / 1000);
   const topicId = directMessageExtra(message).direct_messages_topic_id ?? null;
+  // Shown only on the owner/group-admin /missing list, never to users.
+  const requesterUsername = String(query.from?.username || "").replace(/^@/, "");
+  const requesterFirstName = String(query.from?.first_name || query.from?.last_name || "");
   const prior = await env.DB.prepare(
     "SELECT id,status FROM missing_book_requests WHERE query_key=? AND user_id=?"
   ).bind(prompt.query_key, String(query.from.id)).first();
@@ -3143,22 +3146,23 @@ async function handleMissingRequestCallback(env, query, token) {
     // Double/repeat tap of the same prompt: refresh delivery target only.
     // request_count must never inflate from duplicate taps.
     await env.DB.prepare(
-      "UPDATE missing_book_requests SET query_text=?, chat_id=?, topic_id=? WHERE id=? AND status='pending'"
-    ).bind(prompt.query_text, String(message.chat.id), topicId, prior.id).run();
+      "UPDATE missing_book_requests SET query_text=?, chat_id=?, topic_id=?, username=?, first_name=? WHERE id=? AND status='pending'"
+    ).bind(prompt.query_text, String(message.chat.id), topicId, requesterUsername, requesterFirstName, prior.id).run();
     await answer("တောင်းဆိုမှု မှတ်ထားပြီးသားပါရှင် 🔔");
   } else if (decision === "reactivate") {
     await env.DB.prepare(
       `UPDATE missing_book_requests SET query_text=?, chat_id=?, topic_id=?, status='pending',
          request_count=request_count+1, last_requested_at=?, last_error='',
+         username=?, first_name=?,
          notified_at=NULL, dismissed_by='', dismissed_at=NULL WHERE id=?`
-    ).bind(prompt.query_text, String(message.chat.id), topicId, now, prior.id).run();
+    ).bind(prompt.query_text, String(message.chat.id), topicId, now, requesterUsername, requesterFirstName, prior.id).run();
     await answer("🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်");
   } else {
     await env.DB.prepare(
-      `INSERT INTO missing_book_requests(query_key,query_text,user_id,chat_id,topic_id,status,request_count,first_requested_at,last_requested_at)
-       VALUES(?,?,?,?,?,'pending',1,?,?)
+      `INSERT INTO missing_book_requests(query_key,query_text,user_id,chat_id,topic_id,status,request_count,first_requested_at,last_requested_at,username,first_name)
+       VALUES(?,?,?,?,?,'pending',1,?,?,?,?,?)
        ON CONFLICT(query_key,user_id) DO NOTHING`
-    ).bind(prompt.query_key, prompt.query_text, String(query.from.id), String(message.chat.id), topicId, now, now).run();
+    ).bind(prompt.query_key, prompt.query_text, String(query.from.id), String(message.chat.id), topicId, now, now, requesterUsername, requesterFirstName).run();
     await answer("🔔 တောင်းဆိုမှု မှတ်ထားပြီရှင်");
   }
   const row = await env.DB.prepare(
@@ -3670,8 +3674,12 @@ function missingListCleanup(env, chat) {
 async function sendMissingList(env, chat, page = 0, editMessageId = null) {
   const cleanup = missingListCleanup(env, chat);
   const rows = await env.DB.prepare(
-    `SELECT query_key,query_text,user_id,request_count,last_requested_at
-     FROM missing_book_requests WHERE status='pending' ORDER BY last_requested_at DESC LIMIT 500`
+    `SELECT m.query_key,m.query_text,m.user_id,m.request_count,m.last_requested_at,
+            COALESCE(NULLIF(m.username,''), k.username, '') AS username,
+            COALESCE(NULLIF(m.first_name,''), k.first_name, '') AS first_name
+     FROM missing_book_requests m
+     LEFT JOIN known_users k ON CAST(k.user_id AS TEXT) = CAST(m.user_id AS TEXT)
+     WHERE m.status='pending' ORDER BY m.last_requested_at DESC LIMIT 500`
   ).all();
   const groups = groupMissingRequests(rows.results || []);
   const chatType = isGroupChat(chat) ? chat.type : "private";
@@ -3708,9 +3716,10 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
       console.log("Missing list near-match check skipped", error?.message || "unknown error");
     }
     const token = await createMissingPrompt(env, group.queryText);
+    const requesterText = formatMissingRequesters(group.requesters, 5);
     entries.push({
       label: `📋 ${group.queryText}`,
-      sub: `👥 လူ ${group.distinctUsers} ယောက် · 🔔 ${group.totalRequests} ကြိမ် · နောက်ဆုံး ${lastDate}${nearText}`,
+      sub: `👥 လူ ${group.distinctUsers} ယောက် · 🔔 ${group.totalRequests} ကြိမ် · နောက်ဆုံး ${lastDate}${requesterText ? `\n👤 တောင်းသူ: ${requesterText}` : ""}${nearText}`,
       actionIcon: "🗑️", actionCallback: `miss:dismiss:${token}`,
     });
   }

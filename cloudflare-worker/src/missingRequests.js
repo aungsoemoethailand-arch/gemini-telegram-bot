@@ -40,12 +40,27 @@ export function groupMissingRequests(rows) {
         queryKey,
         queryText: String(row.query_text || ""),
         userIds: new Set(),
+        requesters: new Map(),
         totalRequests: 0,
         lastRequestedAt: 0,
       };
       groups.set(queryKey, group);
     }
-    if (row.user_id != null && String(row.user_id) !== "") group.userIds.add(String(row.user_id));
+    if (row.user_id != null && String(row.user_id) !== "") {
+      const userId = String(row.user_id);
+      group.userIds.add(userId);
+      const seen = group.requesters.get(userId);
+      const last = Number(row.last_requested_at || 0);
+      // Latest row wins so a changed username/first name is what shows.
+      if (!seen || last >= seen.lastRequestedAt) {
+        group.requesters.set(userId, {
+          userId,
+          username: String(row.username || "").replace(/^@/, ""),
+          firstName: String(row.first_name || ""),
+          lastRequestedAt: last,
+        });
+      }
+    }
     group.totalRequests += Math.max(1, Number(row.request_count || 1));
     const last = Number(row.last_requested_at || 0);
     if (last >= group.lastRequestedAt) {
@@ -58,6 +73,8 @@ export function groupMissingRequests(rows) {
       queryKey: group.queryKey,
       queryText: group.queryText,
       distinctUsers: group.userIds.size,
+      requesters: [...group.requesters.values()]
+        .sort((a, b) => b.lastRequestedAt - a.lastRequestedAt),
       totalRequests: group.totalRequests,
       lastRequestedAt: group.lastRequestedAt,
     }))
@@ -122,4 +139,22 @@ export function missingConfirmationBlocks(requestRow) {
     { type: "buttons", align: "center", buttons: [{ text: "❌ တောင်းဆိုမှု ပယ်ဖျက်မယ်", callback_data: `miss:cancel:${requestRow.id}` }] },
     { type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] },
   ];
+}
+
+// Compact requester line for the owner/admin /missing list only:
+// @username when present, else first name, else the numeric user id.
+// Capped so one popular request cannot make the card very long.
+export function formatMissingRequesters(requesters, cap = 5) {
+  const list = requesters || [];
+  if (!list.length) return "";
+  const label = (r) => {
+    const username = String(r?.username || "").replace(/^@/, "").trim();
+    if (username) return `@${username}`;
+    const firstName = String(r?.firstName || r?.first_name || "").trim();
+    if (firstName) return firstName;
+    return `ID ${r?.userId ?? r?.user_id ?? "?"}`;
+  };
+  const shown = list.slice(0, Math.max(1, cap)).map(label).join(", ");
+  const extra = list.length - Math.max(1, cap);
+  return extra > 0 ? `${shown} နှင့် နောက်ထပ် ${extra} ယောက်` : shown;
 }

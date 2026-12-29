@@ -100,3 +100,25 @@ test("confirmation blocks consume request button, keep cancel + Menu, no slash c
   const callbacks = blocks.flatMap((b) => (b.buttons || []).map((x) => x.callback_data));
   assert.deepEqual(callbacks, ["miss:cancel:9", "menu:home"]);
 });
+
+test("requesters: username, first-name and id fallbacks, capped at 5", async () => {
+  const { formatMissingRequesters } = await import("../src/missingRequests.js");
+  const groups = groupMissingRequests([
+    { query_key: "a", query_text: "A", user_id: "1", username: "old_name", first_name: "Old", request_count: 1, last_requested_at: 100 },
+    { query_key: "a", query_text: "A", user_id: "1", username: "@new_name", first_name: "New", request_count: 1, last_requested_at: 200 },
+    { query_key: "a", query_text: "A", user_id: "2", username: "", first_name: "မောင်မောင်", request_count: 1, last_requested_at: 150 },
+    { query_key: "a", query_text: "A", user_id: "3", username: "", first_name: "", request_count: 1, last_requested_at: 120 },
+  ]);
+  // Latest row wins for a changed username; most recent requester first.
+  assert.equal(formatMissingRequesters(groups[0].requesters), "@new_name, မောင်မောင်, ID 3");
+  const many = Array.from({ length: 8 }, (_, i) => ({ userId: String(i + 1), username: `user${i + 1}`, firstName: "", lastRequestedAt: i }));
+  assert.equal(formatMissingRequesters(many), "@user1, @user2, @user3, @user4, @user5 နှင့် နောက်ထပ် 3 ယောက်");
+  assert.equal(formatMissingRequesters([]), "");
+});
+
+test("migration 0031 adds requester name columns and backfills from known_users", () => {
+  const sql = readFileSync(new URL("../migrations/0031_missing_requester_names.sql", import.meta.url), "utf8");
+  assert.match(sql, /ALTER TABLE missing_book_requests ADD COLUMN username/);
+  assert.match(sql, /ALTER TABLE missing_book_requests ADD COLUMN first_name/);
+  assert.match(sql, /FROM known_users/);
+});
