@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  WEEKLY_POPULAR_CHANNEL_DM_URL,
   WEEKLY_POPULAR_FOOTER,
+  WEEKLY_POPULAR_FOOTER_RICH_TEXT,
   WEEKLY_POPULAR_HEADING,
   isMondayDate,
   myanmarNumber,
@@ -72,14 +74,21 @@ test("mockup wording: heading, numbered read buttons own rows, footer", () => {
   assert.equal(blocks.length, 5);
   assert.deepEqual(blocks[1].buttons, [{ text: "📖 ၁။ ခန်းဆောင်နီအိပ်မက် — မြသန်းတင့်", url: "https://t.me/TheBookR/1" }]);
   assert.deepEqual(blocks[2].buttons, [{ text: "📖 ၂။ အမှတ်တရ — ဂျူး", url: "https://t.me/TheBookR/2" }]);
-  assert.deepEqual(blocks[4], { type: "paragraph", text: WEEKLY_POPULAR_FOOTER });
+  assert.deepEqual(blocks[4], { type: "paragraph", text: WEEKLY_POPULAR_FOOTER_RICH_TEXT });
+  // Footer wording unchanged; "Channel Direct Message" is a link.
+  assert.equal(WEEKLY_POPULAR_FOOTER, "စာအုပ်ရှာချင်ရင် Channel Direct Message မှာ နာမည်ရိုက်ရှာပါ");
+  assert.equal(WEEKLY_POPULAR_CHANNEL_DM_URL, "http://t.me/TheBookR?direct");
+  assert.deepEqual(WEEKLY_POPULAR_FOOTER_RICH_TEXT[1],
+    { type: "url", text: "Channel Direct Message", url: "http://t.me/TheBookR?direct" });
+  assert.equal(WEEKLY_POPULAR_FOOTER_RICH_TEXT.map(
+    (part) => (typeof part === "string" ? part : part.text)).join(""), WEEKLY_POPULAR_FOOTER);
   assert.equal(myanmarNumber(5), "၅");
 
   const escape = (value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;");
   const html = weeklyPopularHtml([book(1, "a<b", "c&d")], escape);
   assert.match(html, /🔥 ဒီအပတ် လူကြိုက်အများဆုံး စာအုပ်များ/);
   assert.match(html, /၁။ <a href="https:\/\/t\.me\/TheBookR\/1">📖 a&lt;b — c&amp;d<\/a>/);
-  assert.match(html, /Channel Direct Message မှာ နာမည်ရိုက်ရှာပါ/);
+  assert.match(html, /စာအုပ်ရှာချင်ရင် <a href="http:\/\/t\.me\/TheBookR\?direct">Channel Direct Message<\/a> မှာ နာမည်ရိုက်ရှာပါ/);
 });
 
 test("toggle lives in the group settings category, default on", () => {

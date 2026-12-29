@@ -16,6 +16,7 @@ import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, author
 import { mergePopularRows } from "./popularDedupe.js";
 import { previousWeekKey, selectWeeklyPopularBooks, weeklyPopularBlocks, weeklyPopularHtml, weeklyPopularWindowOpen } from "./weeklyPopular.js";
 import { rehydrateSessionRows, searchTotalText, sessionRowRefs, sessionRowsNeedRehydrate } from "./searchResults.js";
+import { isBroadcastGroupChat, storedChatType } from "./connectedChats.js";
 
 // No result cap: search filters the cached catalog in memory, so all
 // matches return and pagination (5/page) covers them; the heading
@@ -991,7 +992,10 @@ async function isBotUserBlocked(env, user) {
 }
 
 async function rememberChat(env, chat) {
-  if (!chat?.id || !["group", "supergroup", "channel"].includes(chat.type)) return;
+  // Channel DM chats carry type "supergroup" + is_direct_messages;
+  // storedChatType persists them as "channel_dm" so group broadcast
+  // lists never try to post to them (topic-required failure).
+  if (!chat?.id || (!chat.is_direct_messages && !["group", "supergroup", "channel"].includes(chat.type))) return;
   const cacheKey = String(chat.id);
   const now = Date.now();
   if (now - Number(chatWriteCache.get(cacheKey) || 0) < 300000) return;
@@ -1000,7 +1004,7 @@ async function rememberChat(env, chat) {
   await env.DB.prepare(
     `INSERT INTO connected_chats(chat_id,chat_type,title,username,last_seen) VALUES(?,?,?,?,?)
      ON CONFLICT(chat_id) DO UPDATE SET chat_type=excluded.chat_type,title=excluded.title,username=excluded.username,last_seen=excluded.last_seen`
-  ).bind(chat.id, chat.type, chat.title || "", chat.username || "", Math.floor(Date.now() / 1000)).run();
+  ).bind(chat.id, storedChatType(chat), chat.title || "", chat.username || "", Math.floor(Date.now() / 1000)).run();
 }
 
 async function getBotIdentity(env) {
@@ -1031,6 +1035,9 @@ async function connectedGroups(env) {
   for (const row of rows.results || []) {
     try {
       const chat = (await telegram(env, "getChat", { chat_id: row.chat_id })).result || {};
+      // Live check: a stale row can still label the Channel DM chat a
+      // supergroup; getChat's is_direct_messages flag excludes it.
+      if (!isBroadcastGroupChat(chat)) continue;
       let status = "unknown";
       if (botId) status = (await telegram(env, "getChatMember", { chat_id: row.chat_id, user_id: botId })).result?.status || "unknown";
       if (!["member", "administrator", "creator"].includes(status)) continue;

@@ -15,6 +15,16 @@
 export const WEEKLY_POPULAR_HEADING = "🔥 ဒီအပတ် လူကြိုက်အများဆုံး စာအုပ်များ";
 export const WEEKLY_POPULAR_FOOTER =
   "စာအုပ်ရှာချင်ရင် Channel Direct Message မှာ နာမည်ရိုက်ရှာပါ";
+// Owner 2026-12-30: the words "Channel Direct Message" in the footer
+// are a tappable link to the Channel DM (same URL as the Bot DM
+// redirect). Rich paragraph text is a RichText array with a
+// {type:"url",text,url} segment; HTML fallback uses <a href>.
+export const WEEKLY_POPULAR_CHANNEL_DM_URL = "http://t.me/TheBookR?direct";
+export const WEEKLY_POPULAR_FOOTER_RICH_TEXT = [
+  "စာအုပ်ရှာချင်ရင် ",
+  { type: "url", text: "Channel Direct Message", url: WEEKLY_POPULAR_CHANNEL_DM_URL },
+  " မှာ နာမည်ရိုက်ရှာပါ",
+];
 export const WEEKLY_POPULAR_MIN_USERS = 5;
 export const WEEKLY_POPULAR_MIN_BOOKS = 3;
 export const WEEKLY_POPULAR_TOP = 5;
@@ -88,7 +98,7 @@ export function weeklyPopularBlocks(books) {
       }],
     });
   });
-  blocks.push({ type: "paragraph", text: WEEKLY_POPULAR_FOOTER });
+  blocks.push({ type: "paragraph", text: WEEKLY_POPULAR_FOOTER_RICH_TEXT });
   return blocks;
 }
 
@@ -98,6 +108,6 @@ export function weeklyPopularHtml(books, escapeHtml) {
     lines.push(
       `${myanmarNumber(index + 1)}။ <a href="${escapeHtml(book.link)}">📖 ${escapeHtml(bookLabel(book))}</a>`);
   });
-  lines.push("", escapeHtml(WEEKLY_POPULAR_FOOTER));
+  lines.push("", `စာအုပ်ရှာချင်ရင် <a href="${WEEKLY_POPULAR_CHANNEL_DM_URL}">Channel Direct Message</a> မှာ နာမည်ရိုက်ရှာပါ`);
   return lines.join("\n");
 }
