@@ -11,6 +11,7 @@ import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForComman
 import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
 import { MISSING_PROMPT_TTL_SECONDS, SPAM_STRIKE_DECAY_SECONDS, callbackRateDecision, capSearchQuery, missingPromptExpired, missingRequestCapDecision, morningGreetingWindowOpen, parseMuteSecondsValidated } from "./yellowFixes.js";
 import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery.js";
+import { actionButtonsRow, bookListLabel, navButtonsRow, numberedListText, pushRichRow, readButtonsRow, shelfButtonsRow } from "./listCard.js";
 import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, authorFollowCapDecision, isAuthorFollowMatch, parseAuthorFollowCallback, planAuthorNotifications } from "./authorFollow.js";
 
 const MAX_BOOK_RESULTS = 40;
@@ -347,8 +348,8 @@ async function popularSearchReport(env, message, requestedPeriod = "all") {
     ).bind(scope, period, periodKey).all();
   }
   if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
-  const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b>\n   👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
-  return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
+  const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b> — 👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+  return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
 }
 
 const CATEGORY_SEARCH_ALIASES = [
@@ -1719,18 +1720,24 @@ function secretaryFallback(message) {
   return pool[index];
 }
 
+
 async function sendBusinessBookResults(env, message, query, rows) {
   const visible = rows.slice(0, BOOK_RESULTS_PER_PAGE);
-  const lines = [`<b>📚 ${escapeHtml(query)}</b> နဲ့ ကိုက်ညီတဲ့ စာအုပ် ${rows.length} အုပ် တွေ့ပါတယ်ခင်ဗျာ။`, "အောက်က ခလုတ်ကနေ တိုက်ရိုက်ဖွင့်ကြည့်နိုင်ပါတယ်ခင်ဗျာ။"];
-  const buttons = [];
-  visible.forEach((row, index) => {
-    lines.push(`\n<b>${index + 1}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}`);
+  const authorOnly = rows.length > 0 && rows.every((row) => normalize(row.author) === normalize(query));
+  const lines = [
+    `<b>📚 ${escapeHtml(query)}</b>`,
+    `စာအုပ် ${rows.length} အုပ်`,
+    visible.map((row, index) => `${index + 1}. ${escapeHtml(bookListLabel(row, { authorOnly }))}`).join("\n"),
+  ];
+  const readRow = readButtonsRow(visible.map((row, index) => {
     try {
       const url = new URL(String(row.link || ""));
-      if (["http:", "https:"].includes(url.protocol)) buttons.push([{ text: `📖 ${`${index + 1}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: url.toString() }]);
-    } catch {}
+      return ["http:", "https:"].includes(url.protocol) ? { number: index + 1, url: url.toString() } : null;
+    } catch { return null; }
+  }));
+  return sendBusinessMessage(env, message, lines.join("\n"), {
+    ...(readRow.length ? { reply_markup: { inline_keyboard: [readRow] } } : {}),
   });
-  return sendBusinessMessage(env, message, lines.join("\n"), { reply_markup: { inline_keyboard: buttons } });
 }
 
 async function loadSecretaryContext(env, message) {
@@ -3348,6 +3355,7 @@ async function authorFollowButton(env, userId, book, context = "") {
   };
 }
 
+
 async function sendAuthorFollowList(env, message, userId, page = 0, editMessageId = null) {
   const extra = directMessageExtra(message);
   const rows = await env.DB.prepare(
@@ -3363,28 +3371,25 @@ async function sendAuthorFollowList(env, message, userId, page = 0, editMessageI
     blocks.push({ type: "paragraph", text: "စောင့်ကြည့်ထားတဲ့ စာရေးဆရာ မရှိသေးပါဘူးရှင်။ စာရေးဆရာနာမည် ရှာတွေ့တဲ့အခါ “🔔 စာအုပ်အသစ် ရရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ စောင့်ကြည့်ထားနိုင်ပါတယ်။" });
     fallbackLines.push("\nစောင့်ကြည့်ထားတဲ့ စာရေးဆရာ မရှိသေးပါဘူးရှင်။");
   } else {
-    blocks.push({ type: "paragraph", text: `စာအုပ်အသစ် တင်လိုက်ရင် ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။\nစာမျက်နှာ ${safePage + 1}/${pageCount}` });
-    fallbackLines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
-    items.forEach((row, index) => {
-      const number = safePage * 5 + index + 1;
-      const name = String(row.author_display || "စာရေးဆရာ");
-      blocks.push({ type: "paragraph", text: `${number}. ${name}` });
-      const removeButton = { text: `🗑️ ဖြုတ်မယ် — ${name.slice(0, 40)}`, callback_data: `author:remove:${row.id}:${safePage}` };
-      blocks.push({ type: "buttons", align: "left", buttons: [removeButton] });
-      fallbackLines.push(`\n<b>${number}. ${escapeHtml(name)}</b>`);
-      fallbackButtons.push([removeButton]);
-    });
-    if (pageCount > 1) {
-      const nav = [];
-      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:authors:${safePage - 1}` });
-      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:authors:${safePage + 1}` });
-      blocks.push({ type: "buttons", align: "center", buttons: nav });
-      fallbackButtons.push(nav);
-    }
+    const start = safePage * 5 + 1;
+    const sub = `စာမျက်နှာ ${safePage + 1}/${pageCount}`;
+    blocks.push({ type: "paragraph", text: sub });
+    blocks.push({ type: "paragraph", text: numberedListText(items.map((row) => String(row.author_display || "စာရေးဆရာ")), start) });
+    fallbackLines.push(sub, items.map((row, index) => `${start + index}. ${escapeHtml(String(row.author_display || "စာရေးဆရာ"))}`).join("\n"));
+    const removeRow = actionButtonsRow("🗑️", items.map((row, index) => ({
+      number: start + index,
+      callback_data: `author:remove:${row.id}:${safePage}`,
+    })));
+    pushRichRow(blocks, removeRow);
+    if (removeRow.length) fallbackButtons.push(removeRow);
   }
-  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
-  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
-  fallbackButtons.push([homeButton]);
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `menu:authors:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `menu:authors:${safePage + 1}` : "",
+    homeCallback: "menu:home",
+  });
+  pushRichRow(blocks, nav);
+  fallbackButtons.push(nav);
   if (richSearchEnabled(env, "channel_dm")) {
     try {
       return editMessageId
@@ -3663,6 +3668,7 @@ function missingListCleanup(env, chat) {
   return isGroupChat(chat) ? { __deleteAfterSeconds: resultDeleteSeconds(env) } : {};
 }
 
+
 async function sendMissingList(env, chat, page = 0, editMessageId = null) {
   const cleanup = missingListCleanup(env, chat);
   const rows = await env.DB.prepare(
@@ -3689,12 +3695,8 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
   }
   const { page: safePage, pageCount, items } = paginate(groups, page, MISSING_LIST_PAGE_SIZE);
   const totalUsers = new Set((rows.results || []).map((row) => String(row.user_id))).size;
-  const blocks = [
-    { type: "heading", size: 2, text: "📋 မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်များ" },
-    { type: "paragraph", text: `စာအုပ်/နာမည် ${groups.length} မျိုး · တောင်းထားသူ လူ ${totalUsers} ယောက် · စာမျက်နှာ ${safePage + 1}/${pageCount}` },
-  ];
-  const fallbackLines = [`📋 <b>မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်များ</b>`, `စာအုပ်/နာမည် ${groups.length} မျိုး · တောင်းထားသူ လူ ${totalUsers} ယောက် · စာမျက်နှာ ${safePage + 1}/${pageCount}`];
-  const fallbackButtons = [];
+  const labels = [];
+  const dismissEntries = [];
   for (const [index, group] of items.entries()) {
     const number = safePage * MISSING_LIST_PAGE_SIZE + index + 1;
     const lastDate = group.lastRequestedAt
@@ -3708,20 +3710,32 @@ async function sendMissingList(env, chat, page = 0, editMessageId = null) {
     } catch (error) {
       console.log("Missing list near-match check skipped", error?.message || "unknown error");
     }
-    blocks.push({ type: "paragraph", text: `${number}. ${group.queryText}\n👥 လူ ${group.distinctUsers} ယောက် · 🔔 တောင်းဆိုမှု ${group.totalRequests} ကြိမ် · နောက်ဆုံး ${lastDate}${nearText}` });
+    labels.push(`${group.queryText} — 👥 လူ ${group.distinctUsers} ယောက် · 🔔 ${group.totalRequests} ကြိမ် · နောက်ဆုံး ${lastDate}${nearText}`);
     const token = await createMissingPrompt(env, group.queryText);
-    const dismissButton = { text: `🗑️ ပယ်ဖျက်မယ် — ${group.queryText.slice(0, 40)}`, callback_data: `miss:dismiss:${token}` };
-    blocks.push({ type: "buttons", align: "left", buttons: [dismissButton] });
-    fallbackLines.push(`\n<b>${number}. ${escapeHtml(group.queryText)}</b>\n👥 လူ ${group.distinctUsers} ယောက် · 🔔 တောင်းဆိုမှု ${group.totalRequests} ကြိမ် · နောက်ဆုံး ${lastDate}${escapeHtml(nearText)}`);
-    fallbackButtons.push([dismissButton]);
+    dismissEntries.push({ number, callback_data: `miss:dismiss:${token}` });
   }
-  if (pageCount > 1) {
-    const nav = [];
-    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `miss:list:${safePage - 1}` });
-    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `miss:list:${safePage + 1}` });
-    blocks.push({ type: "buttons", align: "center", buttons: nav });
-    fallbackButtons.push(nav);
-  }
+  const start = safePage * MISSING_LIST_PAGE_SIZE + 1;
+  const sub = `စာအုပ်/နာမည် ${groups.length} မျိုး · တောင်းထားသူ လူ ${totalUsers} ယောက် · စာမျက်နှာ ${safePage + 1}/${pageCount}`;
+  const blocks = [
+    { type: "heading", size: 2, text: "📋 မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်များ" },
+    { type: "paragraph", text: sub },
+    { type: "paragraph", text: numberedListText(labels, start) },
+  ];
+  const fallbackLines = [
+    `📋 <b>မတွေ့သေးလို့ တောင်းထားတဲ့ စာအုပ်များ</b>`,
+    sub,
+    labels.map((label, index) => `${start + index}. ${escapeHtml(label)}`).join("\n"),
+  ];
+  const fallbackButtons = [];
+  const dismissRow = actionButtonsRow("🗑️", dismissEntries);
+  pushRichRow(blocks, dismissRow);
+  if (dismissRow.length) fallbackButtons.push(dismissRow);
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `miss:list:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `miss:list:${safePage + 1}` : "",
+  });
+  pushRichRow(blocks, nav);
+  if (nav.length) fallbackButtons.push(nav);
   if (richSearchEnabled(env, chatType)) {
     try {
       return editMessageId
@@ -3780,26 +3794,32 @@ async function handleMyRequestsCommand(env, message, editMessageId = null, page 
   const allRequests = rows.results || [];
   // 5 per page like shelf/popular so the card never gets very long.
   const { page: safePage, pageCount, items: requests } = shelfPage(allRequests, page, 5);
+  const start = safePage * 5 + 1;
   const blocks = [{ type: "heading", size: 2, text: "🔔 တောင်းထားတဲ့ စာအုပ်များ" }];
+  const fallbackLines = ["🔔 <b>တောင်းထားတဲ့ စာအုပ်များ</b>"];
+  const fallbackButtons = [];
   if (!allRequests.length) {
     blocks.push({ type: "paragraph", text: "အခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။ စာအုပ်နာမည် ရှာလို့ မတွေ့ရင် “🔔 ရလာရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ တောင်းထားနိုင်ပါတယ်။" });
+    fallbackLines.push("\nအခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။");
   } else {
-    blocks.push({ type: "paragraph", text: "channel မှာ တင်ပေးလိုက်တဲ့အခါ ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။" });
-    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
-    for (const [index, row] of requests.entries()) {
-      blocks.push({ type: "paragraph", text: `${safePage * 5 + index + 1}. ${row.query_text}` });
-      blocks.push({ type: "buttons", align: "left", buttons: [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}:list${safePage}` }] });
-    }
-    if (pageCount > 1) {
-      const nav = [];
-      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:requests:${safePage - 1}` });
-      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:requests:${safePage + 1}` });
-      blocks.push({ type: "buttons", align: "center", buttons: nav });
-    }
+    const sub = `စာအုပ် ${allRequests.length} အုပ် · စာမျက်နှာ ${safePage + 1}/${pageCount}`;
+    blocks.push({ type: "paragraph", text: sub });
+    blocks.push({ type: "paragraph", text: numberedListText(requests.map((row) => String(row.query_text)), start) });
+    fallbackLines.push(sub, requests.map((row, index) => `${start + index}. ${escapeHtml(row.query_text)}`).join("\n"));
+    const cancelRow = actionButtonsRow("❌", requests.map((row, index) => ({
+      number: start + index,
+      callback_data: `miss:cancel:${row.id}:list${safePage}`,
+    })));
+    pushRichRow(blocks, cancelRow);
+    if (cancelRow.length) fallbackButtons.push(cancelRow);
   }
-  if (channelMenuEnabled(env)) {
-    blocks.push({ type: "buttons", align: "center", buttons: [{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }] });
-  }
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `menu:requests:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `menu:requests:${safePage + 1}` : "",
+    homeCallback: channelMenuEnabled(env) ? "menu:home" : "",
+  });
+  pushRichRow(blocks, nav);
+  if (nav.length) fallbackButtons.push(nav);
   if (richSearchEnabled(env, "channel_dm")) {
     try {
       return editMessageId
@@ -3809,31 +3829,14 @@ async function handleMyRequestsCommand(env, message, editMessageId = null, page 
       console.error("Rich myrequests failed; using HTML fallback", error?.message || "unknown error");
     }
   }
-  const lines = ["🔔 <b>တောင်းထားတဲ့ စာအုပ်များ</b>"];
-  if (!allRequests.length) lines.push("\nအခုလက်ရှိ တောင်းထားတဲ့ စာအုပ် မရှိသေးပါဘူးရှင်။");
-  else lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
-  requests.forEach((row, index) => lines.push(`\n${safePage * 5 + index + 1}. ${escapeHtml(row.query_text)}`));
-  const myReqButtons = requests.map((row) => [{ text: `❌ ပယ်ဖျက်မယ် — ${String(row.query_text).slice(0, 40)}`, callback_data: `miss:cancel:${row.id}:list${safePage}` }]);
-  if (pageCount > 1) {
-    const nav = [];
-    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:requests:${safePage - 1}` });
-    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:requests:${safePage + 1}` });
-    myReqButtons.push(nav);
-  }
-  if (channelMenuEnabled(env)) myReqButtons.push([{ text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" }]);
   const myReqPayload = {
     ...cleanup,
-    ...(myReqButtons.length ? { reply_markup: { inline_keyboard: myReqButtons } } : {}),
+    ...(fallbackButtons.length ? { reply_markup: { inline_keyboard: fallbackButtons } } : {}),
   };
   return editMessageId
-    ? editMessage(env, message.chat.id, editMessageId, lines.join("\n"), myReqPayload)
-    : sendMessage(env, message.chat.id, lines.join("\n"), myReqPayload);
+    ? editMessage(env, message.chat.id, editMessageId, fallbackLines.join("\n"), myReqPayload)
+    : sendMessage(env, message.chat.id, fallbackLines.join("\n"), myReqPayload);
 }
-
-// ---- Channel DM menu + My Shelf + random book ----
-// User-facing only in Channel Direct Message, Rich buttons only (ordinary
-// inline_keyboard solely as the existing Rich-off/failure fallback).
-// Menu/shelf/random taps never consume search quota or popular stats.
 
 function channelMenuEnabled(env) {
   return runtimeSetting(env, "channel_menu", settingDefault(env, "CHANNEL_MENU_ENABLED"));
@@ -4047,6 +4050,7 @@ async function sendRandomBook(env, message, userId, lastBookId = null, editMessa
     : sendMessage(env, message.chat.id, text, payload);
 }
 
+
 async function sendShelfList(env, message, userId, page = 0, editMessageId = null) {
   const extra = directMessageExtra(message);
   const rows = await env.DB.prepare(
@@ -4056,6 +4060,7 @@ async function sendShelfList(env, message, userId, page = 0, editMessageId = nul
      ORDER BY s.created_at DESC, s.book_id DESC`
   ).bind(String(userId)).all();
   const { page: safePage, pageCount, total, items } = shelfPage(rows.results || [], page, 5);
+  const start = safePage * 5 + 1;
   const blocks = [{ type: "heading", size: 2, text: `❤️ ကျွန်တော့်စာအုပ်စင် (${total} အုပ်)` }];
   const fallbackLines = [`❤️ <b>ကျွန်တော့်စာအုပ်စင် (${total} အုပ်)</b>`];
   const fallbackButtons = [];
@@ -4066,28 +4071,27 @@ async function sendShelfList(env, message, userId, page = 0, editMessageId = nul
     blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
     fallbackButtons.push([randomButton]);
   } else {
-    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
-    items.forEach((book, index) => {
-      const number = safePage * 5 + index + 1;
-      blocks.push({ type: "paragraph", text: `${number}. ${book.title}${book.author ? ` — ${book.author}` : ""}${book.category ? `\n🏷️ ${book.category}` : ""}` });
-      if (book.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) }] });
-      const removeButton = { text: `🗑️ ဖယ်မယ် — ${String(book.title).slice(0, 40)}`, callback_data: `shelf:remove:${book.id}:${safePage}` };
-      blocks.push({ type: "buttons", align: "left", buttons: [removeButton] });
-      fallbackLines.push(`\n<b>${number}. ${escapeHtml(book.title)}</b>${book.author ? ` — ${escapeHtml(book.author)}` : ""}`);
-      if (book.link) fallbackButtons.push([{ text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) }]);
-      fallbackButtons.push([removeButton]);
-    });
-    if (pageCount > 1) {
-      const nav = [];
-      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:shelf:${safePage - 1}` });
-      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:shelf:${safePage + 1}` });
-      blocks.push({ type: "buttons", align: "center", buttons: nav });
-      fallbackButtons.push(nav);
-    }
+    const sub = `စာမျက်နှာ ${safePage + 1}/${pageCount}`;
+    blocks.push({ type: "paragraph", text: sub });
+    blocks.push({ type: "paragraph", text: numberedListText(items.map((book) => bookListLabel(book)), start) });
+    fallbackLines.push(sub, items.map((book, index) => `${start + index}. ${escapeHtml(bookListLabel(book))}`).join("\n"));
+    const readRow = readButtonsRow(items.map((book, index) => ({ number: start + index, url: book.link })));
+    pushRichRow(blocks, readRow);
+    if (readRow.length) fallbackButtons.push(readRow);
+    const removeRow = actionButtonsRow("🗑️", items.map((book, index) => ({
+      number: start + index,
+      callback_data: `shelf:remove:${book.id}:${safePage}`,
+    })));
+    pushRichRow(blocks, removeRow);
+    if (removeRow.length) fallbackButtons.push(removeRow);
   }
-  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
-  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
-  fallbackButtons.push([homeButton]);
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `menu:shelf:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `menu:shelf:${safePage + 1}` : "",
+    homeCallback: "menu:home",
+  });
+  pushRichRow(blocks, nav);
+  fallbackButtons.push(nav);
   if (richSearchEnabled(env, "channel_dm")) {
     try {
       return editMessageId
@@ -4109,6 +4113,7 @@ function popularTabButtons() {
     { text: "❤️ လူကြိုက်အများဆုံး", callback_data: "menu:popular:h:0" },
   ];
 }
+
 
 async function sendPopularBooks(env, message, userId, editMessageId = null, page = 0, tab = "search") {
   const extra = directMessageExtra(message);
@@ -4140,6 +4145,7 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
   }
   // 5 per page (top 10 total = 2 pages) so the card stays short.
   const { page: safePage, pageCount, items: popular } = shelfPage(allPopular, page, 5);
+  const start = safePage * 5 + 1;
   const heading = hearts ? "❤️ လူကြိုက်အများဆုံး စာအုပ်များ" : "🔥 လူကြိုက်များစာအုပ်များ";
   const blocks = [
     { type: "heading", size: 2, text: heading },
@@ -4157,8 +4163,7 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
     blocks.push({ type: "buttons", align: "center", buttons: [randomButton] });
     fallbackButtons.push([randomButton]);
   } else {
-    blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
-    fallbackLines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+    const sub = `စာမျက်နှာ ${safePage + 1}/${pageCount}`;
     let books;
     if (hearts) {
       books = popular;
@@ -4170,38 +4175,36 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
       }
     }
     const saved = await savedBookIds(env, userId, books.map((book) => book?.id));
-    popular.forEach((row, index) => {
+    const labels = popular.map((row, index) => {
       const book = books[index];
-      const number = safePage * 5 + index + 1;
-      const label = book ? `${book.title}${book.author ? ` — ${book.author}` : ""}` : row.query_text;
+      const label = book ? bookListLabel(book) : row.query_text;
       const countLine = hearts
         ? `❤️ လူ ${Number(row.save_users || 0).toLocaleString()} ယောက် သိမ်းထားပါတယ်`
         : `👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`;
-      blocks.push({ type: "paragraph", text: `${number}. ${label}\n${countLine}` });
-      fallbackLines.push(`\n<b>${number}. ${escapeHtml(label)}</b>\n${countLine}`);
-      if (book?.link) {
-        const readButton = { text: `📖 ${`${number}. ${book.title}`.slice(0, 58)}`, url: String(book.link) };
-        blocks.push({ type: "buttons", align: "left", buttons: [readButton] });
-        fallbackButtons.push([readButton]);
-        const toggle = shelfToggleButton(book, saved.has(Number(book.id)), `${hearts ? "h" : "p"}${safePage}`);
-        if (toggle) {
-          blocks.push({ type: "buttons", align: "left", buttons: [toggle] });
-          fallbackButtons.push([toggle]);
-        }
-      }
+      return `${label} — ${countLine}`;
     });
-    if (pageCount > 1) {
-      const tabKey = hearts ? "h" : "s";
-      const nav = [];
-      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:popular:${tabKey}:${safePage - 1}` });
-      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:popular:${tabKey}:${safePage + 1}` });
-      blocks.push({ type: "buttons", align: "center", buttons: nav });
-      fallbackButtons.push(nav);
-    }
+    blocks.push({ type: "paragraph", text: sub });
+    blocks.push({ type: "paragraph", text: numberedListText(labels, start) });
+    fallbackLines.push(sub, labels.map((label, index) => `${start + index}. ${escapeHtml(label)}`).join("\n"));
+    const readRow = readButtonsRow(books.map((book, index) => ({ number: start + index, url: book?.link })));
+    pushRichRow(blocks, readRow);
+    if (readRow.length) fallbackButtons.push(readRow);
+    const shelfRow = shelfButtonsRow(books.map((book, index) => book?.id ? {
+      number: start + index,
+      saved: saved.has(Number(book.id)),
+      callback_data: `shelf:toggle:${book.id}:${hearts ? "h" : "p"}${safePage}`,
+    } : null));
+    pushRichRow(blocks, shelfRow);
+    if (shelfRow.length) fallbackButtons.push(shelfRow);
   }
-  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
-  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
-  fallbackButtons.push([homeButton]);
+  const tabKey = hearts ? "h" : "s";
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `menu:popular:${tabKey}:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `menu:popular:${tabKey}:${safePage + 1}` : "",
+    homeCallback: "menu:home",
+  });
+  pushRichRow(blocks, nav);
+  fallbackButtons.push(nav);
   if (richSearchEnabled(env, "channel_dm")) {
     try {
       return editMessageId
@@ -4548,9 +4551,38 @@ function richMentionText(mention, query) {
   ];
 }
 
-function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf = null) {
+
+function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf = null, authorOnly = false) {
   const pageSize = BOOK_RESULTS_PER_PAGE;
   const visible = rows.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const start = safePage * pageSize + 1;
+  // Style B (approved 2026-12-29) for multi-book results; a single-book
+  // result keeps its existing card.
+  if (rows.length > 1) {
+    const blocks = [
+      { type: "heading", size: 2, text: mention ? richMentionText(mention, query) : `📚 ${query}` },
+      { type: "paragraph", text: `စာအုပ် ${rows.length} အုပ် · စာမျက်နှာ ${safePage + 1}/${pageCount}` },
+    ];
+    if (formatRequest === "pdf") blocks.push({ type: "paragraph", text: "PDF မဟုတ်ဘဲ EPUB format နဲ့ပဲ ရှိပါတယ်ရှင်။ အောက်က button ကနေ ဖွင့်ကြည့်လို့ရပါတယ်။" });
+    blocks.push({ type: "paragraph", text: numberedListText(visible.map((row) => bookListLabel(row, { authorOnly })), start) });
+    pushRichRow(blocks, readButtonsRow(visible.map((row, index) => ({ number: start + index, url: row.link }))));
+    if (shelf) {
+      pushRichRow(blocks, shelfButtonsRow(visible.map((row, index) => row.id ? {
+        number: start + index,
+        saved: shelf.savedIds.has(Number(row.id)),
+        callback_data: `shelf:toggle:${row.id}${shelf.token ? `:q${shelf.token}.${safePage}` : ""}`,
+      } : null)));
+    }
+    if (shelf?.followButton) {
+      blocks.push({ type: "buttons", align: "center", buttons: [shelf.followButton] });
+    }
+    pushRichRow(blocks, navButtonsRow({
+      prevCallback: safePage > 0 ? `search:${token}:${safePage - 1}` : "",
+      nextCallback: safePage < pageCount - 1 ? `search:${token}:${safePage + 1}` : "",
+      homeCallback: shelf ? "menu:home" : "",
+    }));
+    return { blocks, is_rtl: false };
+  }
   const blocks = [
     { type: "heading", size: 2, text: mention ? richMentionText(mention, query) : query },
     { type: "paragraph", text: followUp },
@@ -4589,37 +4621,42 @@ function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, form
   return { blocks, is_rtl: false };
 }
 
+
 function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf = null) {
   const visible = items.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const start = safePage * pageSize + 1;
   const blocks = [
     { type: "heading", size: 2, text: kind === "authors" ? `✍️ စာရေးသူစာရင်း (${items.length} ဦး)` : `📚 စာအုပ်စာရင်း (${items.length} အုပ်)` },
     { type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` },
   ];
-  visible.forEach((row, index) => {
-    const number = safePage * pageSize + index + 1;
-    if (kind === "authors") {
-      blocks.push({ type: "paragraph", text: `${number}. ${String(row.author || "စာရေးသူမသိ")} — စာအုပ် ${row.count} အုပ်` });
-      const followButton = shelf?.followButtons?.get(index);
-      if (followButton) blocks.push({ type: "buttons", align: "left", buttons: [followButton] });
-    } else {
-      const title = String(row.title || "ခေါင်းစဉ်မရှိ");
-      const details = `${number}. ${title}${row.author ? ` — ${row.author}` : ""}${row.category ? `\n🏷️ ${row.category}` : ""}`;
-      blocks.push({ type: "paragraph", text: details });
-      if (row.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: `📖 ${`${number}. ${title}`.slice(0, 58)}`, url: String(row.link) }] });
-      if (shelf && row.id) {
-        blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}:c${safePage}` }] });
-      }
+  if (kind === "authors") {
+    blocks.push({ type: "paragraph", text: numberedListText(
+      visible.map((row) => `${String(row.author || "စာရေးသူမသိ")} — စာအုပ် ${row.count} အုပ်`), start) });
+    if (shelf?.followButtons) {
+      pushRichRow(blocks, visible.map((row, index) => {
+        const followButton = shelf.followButtons.get(index);
+        if (!followButton) return null;
+        const icon = String(followButton.text || "").startsWith("🔕") ? "🔕" : "🔔";
+        return { text: `${icon} ${start + index}`, callback_data: followButton.callback_data };
+      }).filter(Boolean));
     }
-  });
-  if (pageCount > 1) {
-    const buttons = [];
-    if (safePage > 0) buttons.push({ text: "⬅️ နောက်ပြန်", callback_data: `catalog:${kind}:${safePage - 1}` });
-    if (safePage < pageCount - 1) buttons.push({ text: "ရှေ့ဆက် ➡️", callback_data: `catalog:${kind}:${safePage + 1}` });
-    if (buttons.length) blocks.push({ type: "buttons", align: "center", buttons });
+  } else {
+    blocks.push({ type: "paragraph", text: numberedListText(
+      visible.map((row) => bookListLabel(row)), start) });
+    pushRichRow(blocks, readButtonsRow(visible.map((row, index) => ({ number: start + index, url: row.link }))));
+    if (shelf) {
+      pushRichRow(blocks, shelfButtonsRow(visible.map((row, index) => row.id ? {
+        number: start + index,
+        saved: shelf.savedIds.has(Number(row.id)),
+        callback_data: `shelf:toggle:${row.id}:c${safePage}`,
+      } : null)));
+    }
   }
-  if (shelf) {
-    blocks.push({ type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] });
-  }
+  pushRichRow(blocks, navButtonsRow({
+    prevCallback: safePage > 0 ? `catalog:${kind}:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `catalog:${kind}:${safePage + 1}` : "",
+    homeCallback: shelf ? "menu:home" : "",
+  }));
   return { blocks, is_rtl: false };
 }
 
@@ -4644,9 +4681,6 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     ? `📚 ${escapeHtml(query)} ရဲ့ စာအုပ် စုစုပေါင်း (${rows.length}) အုပ် ရှိပါတယ်ရှင်။`
     : `📚 ${escapeHtml(query)} နဲ့ ကိုက်ညီတဲ့ စာအုပ် (${rows.length}) အုပ် တွေ့ပါတယ်ရှင်။`;
   const followUp = authorOnly ? "ဘယ်စာအုပ်လေး လိုချင်လဲ ပြောပါနော်။ အောက်က စာရင်းထဲက ရွေးလို့ရပါတယ်ရှင်။" : intro;
-  const lines = [`<b>${greeting}${headline}</b>`, followUp];
-  if (formatRequest === "pdf") lines.push(`\n${nextPdfNote(chatId)}`);
-  lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
   const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
     ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)), token }
     : null;
@@ -4662,24 +4696,54 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
         token ? `q${token}.${safePage}` : "");
     }
   }
+  const start = safePage * pageSize + 1;
+  const lines = [];
   const buttons = [];
-  visible.forEach((row, index) => {
-    const number = safePage * pageSize + index + 1;
-    lines.push(`\n<b>${number}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}${row.category ? `\n🏷️ ${escapeHtml(row.category)}` : ""}`);
-    if (row.link) buttons.push([{ text: `📖 ${`${number}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: row.link }]);
-    if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${token ? `:q${token}.${safePage}` : ""}` }]);
-  });
-  if (shelf?.followButton) buttons.push([shelf.followButton]);
-  if (pageCount > 1) {
-    const nav = [];
-    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `search:${token}:${safePage - 1}` });
-    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `search:${token}:${safePage + 1}` });
-    buttons.push(nav);
+  if (rows.length > 1) {
+    // Style B HTML fallback: same numbered text + button rows as Rich.
+    lines.push(`<b>${greeting}📚 ${escapeHtml(query)}</b>`);
+    lines.push(`စာအုပ် ${rows.length} အုပ် · စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+    if (formatRequest === "pdf") lines.push(`\n${nextPdfNote(chatId)}`);
+    lines.push(visible.map((row, index) => `${start + index}. ${escapeHtml(bookListLabel(row, { authorOnly }))}`).join("\n"));
+    const readRow = readButtonsRow(visible.map((row, index) => ({ number: start + index, url: row.link })));
+    if (readRow.length) buttons.push(readRow);
+    if (shelf) {
+      const shelfRow = shelfButtonsRow(visible.map((row, index) => row.id ? {
+        number: start + index,
+        saved: shelf.savedIds.has(Number(row.id)),
+        callback_data: `shelf:toggle:${row.id}${token ? `:q${token}.${safePage}` : ""}`,
+      } : null));
+      if (shelfRow.length) buttons.push(shelfRow);
+    }
+    if (shelf?.followButton) buttons.push([shelf.followButton]);
+    const nav = navButtonsRow({
+      prevCallback: safePage > 0 ? `search:${token}:${safePage - 1}` : "",
+      nextCallback: safePage < pageCount - 1 ? `search:${token}:${safePage + 1}` : "",
+      homeCallback: shelf ? "menu:home" : "",
+    });
+    if (nav.length) buttons.push(nav);
+  } else {
+    lines.push(`<b>${greeting}${headline}</b>`, followUp);
+    if (formatRequest === "pdf") lines.push(`\n${nextPdfNote(chatId)}`);
+    lines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+    visible.forEach((row, index) => {
+      const number = safePage * pageSize + index + 1;
+      lines.push(`\n<b>${number}. ${escapeHtml(row.title || "ခေါင်းစဉ်မရှိ")}</b>${row.author ? ` — ${escapeHtml(row.author)}` : ""}${row.category ? `\n🏷️ ${escapeHtml(row.category)}` : ""}`);
+      if (row.link) buttons.push([{ text: `📖 ${`${number}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: row.link }]);
+      if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${token ? `:q${token}.${safePage}` : ""}` }]);
+    });
+    if (shelf?.followButton) buttons.push([shelf.followButton]);
+    if (pageCount > 1) {
+      const nav = [];
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `search:${token}:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `search:${token}:${safePage + 1}` });
+      buttons.push(nav);
+    }
+    if (shelf) buttons.push([{ text: "🎲 နောက်တစ်အုပ်", callback_data: "menu:random" }, { text: "🏠 Menu", callback_data: "menu:home" }]);
   }
-  if (shelf) buttons.push([{ text: "🎲 နောက်တစ်အုပ်", callback_data: "menu:random" }, { text: "🏠 Menu", callback_data: "menu:home" }]);
   const payload = { ...cleanup, reply_markup: { inline_keyboard: buttons } };
   if (richSearchEnabled(env, chatType)) {
-    const richMessage = buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf);
+    const richMessage = buildRichSearchMessage(query, rows, safePage, pageCount, followUp, formatRequest, mention, token, shelf, authorOnly);
     try {
       return editMessageId
         ? await editRichMessage(env, chatId, editMessageId, richMessage)
@@ -4711,8 +4775,9 @@ async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speak
   return sendSearchPage(env, chatId, query, 0, cleanup, exact, token, editMessageId, mention, introIndex, rows, formatRequest, speaker?.chatType || "private", speaker?.user?.id || null);
 }
 
+
 async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId = null, chatType = "private", userId = null) {
-  const pageSize = chatType === "channel_dm" ? 5 : (["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE);
+  const pageSize = 5;
   let items;
   if (kind === "authors") {
     const rows = await env.DB.prepare("SELECT id,chat_id,author,title,category,link,is_review FROM books WHERE author<>'' ORDER BY author").all();
@@ -4733,52 +4798,52 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
   const pageCount = Math.max(1, Math.ceil(items.length / pageSize));
   const safePage = Math.max(0, Math.min(Number(page) || 0, pageCount - 1));
   const visible = items.slice(safePage * pageSize, (safePage + 1) * pageSize);
-  const title = kind === "authors" ? "စာရေးသူစာရင်း" : "စာအုပ်စာရင်း";
-  const lines = [`<b>📚 ${title} (${items.length} ခု)</b>`, `စာမျက်နှာ ${safePage + 1}/${pageCount}`];
-  const buttons = [];
-  visible.forEach((row, index) => {
-    if (kind === "authors") {
-      lines.push(`\n<b>${safePage * pageSize + index + 1}. ${escapeHtml(row.author)}</b> — စာအုပ် ${row.count} အုပ်`);
-    } else {
-      lines.push(`\n<b>${safePage * pageSize + index + 1}. ${escapeHtml(row.title)}</b>${row.author ? `\nစာရေးသူ: ${escapeHtml(row.author)}${row.category ? `\nအမျိုးအစား: ${escapeHtml(row.category)}` : ""}` : ""}`);
-      if (row.link) {
-        try {
-          const bookUrl = new URL(String(row.link).trim());
-          if (bookUrl.protocol === "http:" || bookUrl.protocol === "https:") {
-            lines.push(`<a href="${escapeHtml(bookUrl.href)}">🔗 ဖတ်ရန်</a>`);
-          }
-        } catch {
-          // Skip malformed links from imported records.
-        }
-      }
-    }
-  });
-  if (safePage > 0 || safePage < pageCount - 1) {
-    const navigation = [];
-    if (safePage > 0) navigation.push({ text: "⬅️ နောက်ပြန်", callback_data: `catalog:${kind}:${safePage - 1}` });
-    if (safePage < pageCount - 1) navigation.push({ text: "ရှေ့ဆက် ➡️", callback_data: `catalog:${kind}:${safePage + 1}` });
-    buttons.push(navigation);
-  }
+  const start = safePage * pageSize + 1;
   const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
     ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)) }
     : null;
-  if (shelf && kind === "books") {
-    visible.forEach((row) => {
-      if (row.id) buttons.push([{ text: `${saveToggleLabel(shelf.savedIds.has(Number(row.id)))} — ${String(row.title || "").slice(0, 40)}`, callback_data: `shelf:toggle:${row.id}:c${safePage}` }]);
-    });
-  }
   if (shelf && kind === "authors") {
     shelf.followButtons = new Map();
     for (const [index, row] of visible.entries()) {
       const button = await authorFollowButton(env, userId,
         { id: row.bookId, author: row.bookAuthor || row.author }, `a${safePage}`);
-      if (button) {
-        shelf.followButtons.set(index, button);
-        buttons.push([button]);
-      }
+      if (button) shelf.followButtons.set(index, button);
     }
   }
-  if (shelf) buttons.push([{ text: "🏠 Menu", callback_data: "menu:home" }]);
+  // Style B HTML fallback mirrors the Rich card.
+  const title = kind === "authors" ? `✍️ စာရေးသူစာရင်း (${items.length} ဦး)` : `📚 စာအုပ်စာရင်း (${items.length} အုပ်)`;
+  const lines = [`<b>${title}</b>`, `စာမျက်နှာ ${safePage + 1}/${pageCount}`];
+  const buttons = [];
+  if (kind === "authors") {
+    lines.push(visible.map((row, index) => `${start + index}. ${escapeHtml(row.author)} — စာအုပ် ${row.count} အုပ်`).join("\n"));
+    if (shelf?.followButtons) {
+      const followRow = visible.map((row, index) => {
+        const followButton = shelf.followButtons.get(index);
+        if (!followButton) return null;
+        const icon = String(followButton.text || "").startsWith("🔕") ? "🔕" : "🔔";
+        return { text: `${icon} ${start + index}`, callback_data: followButton.callback_data };
+      }).filter(Boolean);
+      if (followRow.length) buttons.push(followRow);
+    }
+  } else {
+    lines.push(visible.map((row, index) => `${start + index}. ${escapeHtml(bookListLabel(row))}`).join("\n"));
+    const readRow = readButtonsRow(visible.map((row, index) => ({ number: start + index, url: row.link })));
+    if (readRow.length) buttons.push(readRow);
+    if (shelf) {
+      const shelfRow = shelfButtonsRow(visible.map((row, index) => row.id ? {
+        number: start + index,
+        saved: shelf.savedIds.has(Number(row.id)),
+        callback_data: `shelf:toggle:${row.id}:c${safePage}`,
+      } : null));
+      if (shelfRow.length) buttons.push(shelfRow);
+    }
+  }
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `catalog:${kind}:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `catalog:${kind}:${safePage + 1}` : "",
+    homeCallback: shelf ? "menu:home" : "",
+  });
+  if (nav.length) buttons.push(nav);
   const payload = { ...cleanup, ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}) };
   if (richSearchEnabled(env, chatType)) {
     try {
@@ -4792,6 +4857,7 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
   }
   return editMessageId ? editMessage(env, chatId, editMessageId, lines.join("\n"), payload) : sendMessage(env, chatId, lines.join("\n"), payload);
 }
+
 
 async function categoryPage(env, chatId, cleanup = {}, chatType = "private", page = 0, editMessageId = null) {
   const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,is_review FROM books").all();
@@ -4815,11 +4881,16 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private", pag
   const safePage = paged.page;
   const pageCount = paged.pageCount;
   const visibleItems = paged.items;
-  const nav = [];
-  if (pageCount > 1) {
-    if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `cat:${safePage - 1}` });
-    if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `cat:${safePage + 1}` });
-  }
+  const start = safePage * 5 + 1;
+  const nav = navButtonsRow({
+    prevCallback: safePage > 0 ? `cat:${safePage - 1}` : "",
+    nextCallback: safePage < pageCount - 1 ? `cat:${safePage + 1}` : "",
+    homeCallback: chatType === "channel_dm" && channelMenuEnabled(env) ? "menu:home" : "",
+  });
+  const labels = visibleItems.map((item) => {
+    const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
+    return `${item.display} — ${item.count} အုပ် ${bar}`;
+  });
   const updated = new Date().toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
   const lines = [
     `<b>🏷️ စာအုပ်အမျိုးအစား စာရင်း</b>`,
@@ -4829,12 +4900,10 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private", pag
     ``,
     `<b>အမျိုးအစားအလိုက် အရေအတွက်</b>`,
     ...(pageCount > 1 ? [`စာမျက်နှာ ${safePage + 1}/${pageCount}`] : []),
+    labels.map((label, index) => `${start + index}. ${escapeHtml(label)}`).join("\n"),
+    ``,
+    `ရှာရန် — <code>/search ရသ</code> သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။`,
   ];
-  visibleItems.forEach((item, index) => {
-    const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
-    lines.push(`${safePage * 5 + index + 1}. <b>${escapeHtml(item.display)}</b> — <b>${item.count}</b> အုပ် <code>${bar}</code>`);
-  });
-  lines.push(``, `ရှာရန် — <code>/search ရသ</code> သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။`);
   if (richSearchEnabled(env, chatType)) {
     try {
       const blocks = [
@@ -4842,12 +4911,9 @@ async function categoryPage(env, chatId, cleanup = {}, chatType = "private", pag
         { type: "paragraph", text: `စာအုပ်စုစုပေါင်း — ${total} အုပ်\nအမျိုးအစားစုစုပေါင်း — ${items.length} မျိုး` },
       ];
       if (pageCount > 1) blocks.push({ type: "paragraph", text: `စာမျက်နှာ ${safePage + 1}/${pageCount}` });
-      visibleItems.forEach((item, index) => {
-        const bar = "▮".repeat(Math.max(1, Math.round((item.count / max) * 8)));
-        blocks.push({ type: "paragraph", text: `${safePage * 5 + index + 1}. ${item.display} — ${item.count} အုပ် ${bar}` });
-      });
+      blocks.push({ type: "paragraph", text: numberedListText(labels, start) });
       blocks.push({ type: "paragraph", text: "ရှာရန် — /search ရသ သို့မဟုတ် category နာမည်ကို တိုက်ရိုက်ပို့ပါ။" });
-      if (nav.length) blocks.push({ type: "buttons", align: "center", buttons: nav });
+      pushRichRow(blocks, nav);
       return editMessageId
         ? await editRichMessage(env, chatId, editMessageId, { blocks, is_rtl: false })
         : await sendRichMessage(env, chatId, { blocks, is_rtl: false }, cleanup);
