@@ -158,3 +158,32 @@ export function formatMissingRequesters(requesters, cap = 5) {
   const extra = list.length - Math.max(1, cap);
   return extra > 0 ? `${shown} နှင့် နောက်ထပ် ${extra} ယောက်` : shown;
 }
+
+// Owner threshold alert: when distinct pending requesters for one query
+// reach this many, the owner is told once so he knows what to upload
+// first. Fixed at 5 by owner choice (2026-12-30).
+export const MISSING_REQUEST_ALERT_THRESHOLD = 5;
+
+// Crossing decision. "alert" only at/above threshold when not already
+// alerted for this crossing; "reset" when the pending count has dropped
+// below threshold (cancel/dismiss/fulfilled) so a later re-crossing
+// alerts again; otherwise "skip". Disabled never claims, so turning the
+// toggle back on lets the cron sweep alert for an existing crossing.
+export function missingThresholdDecision({ distinctUsers = 0, alreadyAlerted = false, enabled = true, threshold = MISSING_REQUEST_ALERT_THRESHOLD } = {}) {
+  const count = Number(distinctUsers || 0);
+  if (count < threshold) return alreadyAlerted ? "reset" : "skip";
+  if (!enabled) return "skip";
+  return alreadyAlerted ? "skip" : "alert";
+}
+
+export function missingThresholdAlertBlocks({ queryText = "", distinctUsers = 0, latestRequesterLabel = "" } = {}) {
+  const lines = [
+    `“${queryText}” ကို လူ ${distinctUsers} ယောက် တောင်းထားပါပြီ။`,
+  ];
+  if (latestRequesterLabel) lines.push(`နောက်ဆုံး တောင်းသူ: ${latestRequesterLabel}`);
+  lines.push("", "အရင်တင်ပေးရင် ကောင်းမယ့် စာအုပ်ပါ။ စာရင်းအပြည့်အစုံကို /missing နဲ့ စစ်နိုင်ပါတယ်။");
+  return [
+    { type: "heading", size: 2, text: "🔔 တောင်းဆိုသူ များလာပါပြီ" },
+    { type: "paragraph", text: lines.join("\n") },
+  ];
+}

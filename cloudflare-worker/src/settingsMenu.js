@@ -6,7 +6,7 @@ export const SETTINGS_CATEGORIES = [
   {
     id: "search",
     title: "📚 စာအုပ်ရှာဖွေမှု",
-    keys: ["dm_search", "group_search", "search_quota", "member_search_unlimited", "missing_notify"],
+    keys: ["dm_search", "group_search", "search_quota", "member_search_unlimited", "missing_notify", "missing_threshold_alert"],
   },
   {
     id: "ai",

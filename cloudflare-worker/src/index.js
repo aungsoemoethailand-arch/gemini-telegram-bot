@@ -1,5 +1,5 @@
 import Rabbit from "rabbit-node";
-import { formatMissingRequesters, groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingConfirmationBlocks, missingPermissionDecision, missingRequestDecision, paginate } from "./missingRequests.js";
+import { formatMissingRequesters, groupMissingRequests, isExactMissingMatch, missingCandidateKeys, missingConfirmationBlocks, missingPermissionDecision, missingRequestDecision, missingThresholdAlertBlocks, missingThresholdDecision, paginate } from "./missingRequests.js";
 import { decideMemberTagAction, memberActivityTag, memberTagTransition } from "./memberTags.js";
 import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } from "./webhookSecret.js";
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
@@ -566,6 +566,7 @@ const BOT_SETTING_DEFS = [
   ["member_tags", "🏷️ Member Tag အလိုအလျောက်", "MEMBER_TAGS_ENABLED"],
   ["channel_menu", "❤️ Channel DM Menu + စာအုပ်စင်", "CHANNEL_MENU_ENABLED"],
   ["missing_notify", "🔔 တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်", "MISSING_NOTIFY_ENABLED"],
+  ["missing_threshold_alert", "🔔 တောင်းဆိုမှု သတိပေးချက် (လူ ၅ ယောက်)", "MISSING_THRESHOLD_ALERT_ENABLED"],
   ["group_search", "👥 Group ထဲ စာအုပ်ရှာခွင့်", "GROUP_SEARCH_ENABLED"],
   ["author_follow", "👤 စာရေးဆရာ စောင့်ကြည့်စနစ်", "AUTHOR_FOLLOW_ENABLED"],
 ];
@@ -620,6 +621,10 @@ function memberTagsEnabled(env) {
 
 function missingNotifyEnabled(env) {
   return runtimeSetting(env, "missing_notify", settingDefault(env, "MISSING_NOTIFY_ENABLED"));
+}
+
+function missingThresholdAlertEnabled(env) {
+  return runtimeSetting(env, "missing_threshold_alert", settingDefault(env, "MISSING_THRESHOLD_ALERT_ENABLED"));
 }
 
 function authorFollowEnabled(env) {
@@ -3178,6 +3183,13 @@ async function handleMissingRequestCallback(env, query, token) {
     "SELECT id,query_text FROM missing_book_requests WHERE query_key=? AND user_id=?"
   ).bind(prompt.query_key, String(query.from.id)).first();
   if (!row) return null;
+  if (decision !== "already-pending") {
+    await maybeAlertMissingThreshold(env, {
+      queryKey: prompt.query_key,
+      queryText: prompt.query_text,
+      latestRequester: { userId: String(query.from.id), username: requesterUsername, firstName: requesterFirstName },
+    });
+  }
   // Edit in place: consumes the 🔔 button. If the edit itself fails the
   // original button stays and a re-tap is idempotent, so never send a
   // duplicate confirmation message.
@@ -3193,7 +3205,7 @@ async function handleMissingCancelCallback(env, query, requestId, fromList = fal
     callback_query_id: query.id, ...(text ? { text } : {}),
   }).catch(() => {});
   const row = await env.DB.prepare(
-    "SELECT id,query_text,user_id,status FROM missing_book_requests WHERE id=?"
+    "SELECT id,query_key,query_text,user_id,status FROM missing_book_requests WHERE id=?"
   ).bind(Number(requestId)).first();
   if (!row || String(row.user_id) !== String(query.from?.id)) {
     await answer("ဒီတောင်းဆိုမှုကို တောင်းထားတဲ့သူကပဲ ပယ်ဖျက်နိုင်ပါတယ်ရှင်။");
@@ -3203,6 +3215,7 @@ async function handleMissingCancelCallback(env, query, requestId, fromList = fal
     await env.DB.prepare(
       "UPDATE missing_book_requests SET status='cancelled' WHERE id=? AND status='pending'"
     ).bind(row.id).run();
+    await resetMissingThresholdAlertIfBelow(env, row.query_key);
     await answer("✅ တောင်းဆိုမှု ပယ်ဖျက်ပြီးပါပြီ");
   } else if (row.status === "cancelled") {
     await answer("ပယ်ဖျက်ပြီးသားပါရှင်");
@@ -3248,6 +3261,127 @@ async function missingCandidateKeysForBook(env, book) {
     console.log("Author alias lookup for missing match skipped", error?.message || "unknown error");
   }
   return missingCandidateKeys({ titleKey, authorKey, authorAliasKeys });
+}
+
+// ---- Missing-request threshold owner alert ----
+// Distinct pending requesters reaching 5 for one query DM the owner once
+// per crossing (claim row in missing_threshold_alerts), so he knows what
+// to upload first. The claim is deleted when the pending count drops
+// below 5 (cancel/dismiss/fulfilled, plus cron cleanup), so a later
+// re-crossing alerts again. Repeat taps by the same user never count
+// twice: counting is COUNT(DISTINCT user_id) over pending rows, and the
+// check only runs on create/reactivate, never already-pending.
+async function missingPendingDistinctUsers(env, queryKey) {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(DISTINCT user_id) AS users FROM missing_book_requests WHERE query_key=? AND status='pending'"
+  ).bind(queryKey).first();
+  return Number(row?.users || 0);
+}
+
+async function resetMissingThresholdAlertIfBelow(env, queryKey) {
+  try {
+    if ((await missingPendingDistinctUsers(env, queryKey)) < 5) {
+      await env.DB.prepare("DELETE FROM missing_threshold_alerts WHERE query_key=?").bind(queryKey).run();
+    }
+  } catch (error) {
+    console.log("Missing threshold reset skipped", error?.message || "unknown error");
+  }
+}
+
+async function maybeAlertMissingThreshold(env, { queryKey, queryText = "", latestRequester = null } = {}) {
+  let claimed = false;
+  try {
+    if (!queryKey) return false;
+    const distinctUsers = await missingPendingDistinctUsers(env, queryKey);
+    const existing = await env.DB.prepare(
+      "SELECT query_key FROM missing_threshold_alerts WHERE query_key=?"
+    ).bind(queryKey).first();
+    const decision = missingThresholdDecision({
+      distinctUsers,
+      alreadyAlerted: Boolean(existing),
+      enabled: missingThresholdAlertEnabled(env),
+    });
+    if (decision === "reset") {
+      await env.DB.prepare("DELETE FROM missing_threshold_alerts WHERE query_key=?").bind(queryKey).run();
+      return false;
+    }
+    if (decision !== "alert") return false;
+    const ownerId = adminId(env);
+    if (!ownerId) return false;
+    // Claim first so concurrent taps/cron collapse into one alert.
+    const claim = await env.DB.prepare(
+      `INSERT INTO missing_threshold_alerts(query_key,query_text,distinct_users,alerted_at)
+       VALUES(?,?,?,?) ON CONFLICT(query_key) DO NOTHING`
+    ).bind(queryKey, String(queryText || ""), distinctUsers, Math.floor(Date.now() / 1000)).run();
+    if (Number(claim?.meta?.changes || 0) !== 1) return false;
+    claimed = true;
+    let latest = latestRequester;
+    if (!latest) {
+      latest = await env.DB.prepare(
+        `SELECT user_id,username,first_name FROM missing_book_requests
+         WHERE query_key=? AND status='pending' ORDER BY last_requested_at DESC LIMIT 1`
+      ).bind(queryKey).first();
+    }
+    const latestLabel = latest
+      ? formatMissingRequesters([{
+          userId: latest.userId ?? latest.user_id,
+          username: latest.username || "",
+          firstName: latest.firstName ?? latest.first_name ?? "",
+        }], 1)
+      : "";
+    const blocks = missingThresholdAlertBlocks({ queryText, distinctUsers, latestRequesterLabel: latestLabel });
+    try {
+      if (richSearchEnabled(env, "private")) {
+        await sendRichMessage(env, ownerId, { blocks, is_rtl: false }, {});
+      } else {
+        throw new Error("rich_disabled");
+      }
+    } catch (richError) {
+      await sendMessage(env, ownerId,
+        `🔔 <b>တောင်းဆိုသူ များလာပါပြီ</b>\n\n“${escapeHtml(String(queryText || ""))}” ကို လူ ${distinctUsers} ယောက် တောင်းထားပါပြီ။${latestLabel ? `\nနောက်ဆုံး တောင်းသူ: ${escapeHtml(latestLabel)}` : ""}\n\nအရင်တင်ပေးရင် ကောင်းမယ့် စာအုပ်ပါ။ စာရင်းအပြည့်အစုံကို /missing နဲ့ စစ်နိုင်ပါတယ်။`);
+    }
+    return true;
+  } catch (error) {
+    // Release only our own claim so the cron sweep can retry the alert.
+    if (claimed) {
+      await env.DB.prepare("DELETE FROM missing_threshold_alerts WHERE query_key=?")
+        .bind(queryKey).run().catch(() => {});
+    }
+    console.error("Missing threshold owner alert failed", error?.message || "unknown error");
+    return false;
+  }
+}
+
+// Cron safety net (twice-daily schedule): alert crossings the tap path
+// missed (toggle was off, send failed, pre-existing requests), and clear
+// claims whose pending count fell below 5 (fulfilled/cancelled/dismissed)
+// so a later re-crossing alerts again.
+async function sweepMissingThresholdAlerts(env) {
+  await env.DB.prepare(
+    `DELETE FROM missing_threshold_alerts WHERE query_key IN (
+       SELECT a.query_key FROM missing_threshold_alerts a
+       WHERE (SELECT COUNT(DISTINCT m.user_id) FROM missing_book_requests m
+              WHERE m.query_key=a.query_key AND m.status='pending') < 5)`
+  ).run();
+  if (!missingThresholdAlertEnabled(env)) return 0;
+  const rows = await env.DB.prepare(
+    `SELECT m.query_key AS query_key,
+            (SELECT query_text FROM missing_book_requests
+             WHERE query_key=m.query_key AND status='pending'
+             ORDER BY last_requested_at DESC LIMIT 1) AS query_text
+     FROM missing_book_requests m
+     WHERE m.status='pending'
+       AND NOT EXISTS (SELECT 1 FROM missing_threshold_alerts a WHERE a.query_key=m.query_key)
+     GROUP BY m.query_key
+     HAVING COUNT(DISTINCT m.user_id) >= 5
+     LIMIT 10`
+  ).all();
+  let alerted = 0;
+  for (const row of rows.results || []) {
+    if (await maybeAlertMissingThreshold(env, { queryKey: row.query_key, queryText: row.query_text || "" })) alerted += 1;
+    await sleep(100);
+  }
+  return alerted;
 }
 
 async function notifyMissingRequest(env, row, book) {
@@ -3311,6 +3445,7 @@ async function notifyMissingForRecords(env, records) {
       if (notified >= 100) break;
       await sleep(100);
     }
+    for (const key of candidateKeys) await resetMissingThresholdAlertIfBelow(env, key);
   }
   return notified;
 }
@@ -6442,6 +6577,8 @@ async function handleCallback(env, query) {
     await env.DB.prepare(
       "UPDATE missing_book_requests SET status='dismissed', dismissed_by=?, dismissed_at=? WHERE query_key=? AND status='pending'"
     ).bind(String(query.from?.id || ""), Math.floor(Date.now() / 1000), prompt.query_key).run();
+    await env.DB.prepare("DELETE FROM missing_threshold_alerts WHERE query_key=?")
+      .bind(prompt.query_key).run().catch(() => {});
     return sendMissingList(env, message.chat, 0, message.message_id).catch(() => null);
   }
   const secretaryMatch = String(action || "").match(/^secretary:(approve|reject):([a-f0-9]+)$/);
@@ -6544,6 +6681,7 @@ export default {
         job("pruneOldLogs", pruneOldLogs(env)),
         job("githubSync", syncPendingGitHub(env)),
         job("missingSweep", sweepMissingRequests(env)),
+        job("missingThresholdSweep", sweepMissingThresholdAlerts(env)),
         job("memberTagSweep", sweepMemberTagReapply(env)),
         job("usageCheck", usageRun ? checkWorkerUsageAlert(env) : null),
       ]);
