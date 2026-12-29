@@ -14,8 +14,11 @@ import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery
 import { bookListLabel, htmlItemRows, htmlItemSubLines, navButtonsRow, numberedListText, pushRichItems, pushRichRow, resolveListChatType, shelfItemAction } from "./listCard.js";
 import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, authorFollowCapDecision, isAuthorFollowMatch, parseAuthorFollowCallback, planAuthorNotifications } from "./authorFollow.js";
 import { mergePopularRows } from "./popularDedupe.js";
+import { rehydrateSessionRows, searchTotalText, sessionRowRefs, sessionRowsNeedRehydrate } from "./searchResults.js";
 
-const MAX_BOOK_RESULTS = 40;
+// No result cap: search filters the cached catalog in memory, so all
+// matches return and pagination (5/page) covers them; the heading
+// total is the true match count (owner item 3, 2026-12-30).
 const BOOK_RESULTS_PER_PAGE = 5;
 const BOOK_RESULTS_INLINE_LIMIT = 5;
 const BOOKISH_DISCUSSION_GROUP_ID = "-1004383732608";
@@ -1738,7 +1741,7 @@ function secretaryFallback(message) {
 async function sendBusinessBookResults(env, message, query, rows) {
   const visible = rows.slice(0, BOOK_RESULTS_PER_PAGE);
   const authorOnly = rows.length > 0 && rows.every((row) => normalize(row.author) === normalize(query));
-  const lines = [`<b>📚 ${escapeHtml(query)}</b>`, `စာအုပ် ${rows.length} အုပ်`];
+  const lines = [`<b>📚 ${escapeHtml(query)}</b>`, searchTotalText(rows.length, visible.length)];
   const items = visible.map((row) => {
     let url = "";
     try {
@@ -2893,7 +2896,7 @@ async function searchBooks(env, query) {
     const combined = `${entry.author}${entry.title}${entry.category}`;
     const authorGroup = aliases.byKey.get(entry.author)?.group_id || "";
     return entry.author.includes(needle) || entry.authorCore.includes(needle) || entry.title.includes(needle) || entry.category.includes(needle) || (categoryNeedle && entry.category === categoryNeedle) || (queryGroup && authorGroup === queryGroup) || (parts.length > 1 && parts.every((part) => combined.includes(part)));
-  }).map((entry) => entry.row).slice(0, MAX_BOOK_RESULTS);
+  }).map((entry) => entry.row);
 }
 
 function editDistance(left, right) {
@@ -4547,7 +4550,7 @@ async function searchExactBook(env, query) {
     if (entry.isReview) return false;
     const authorGroup = aliases.byKey.get(entry.author)?.group_id || "";
     return entry.author === needle || entry.authorCore === needle || entry.title === needle || entry.category === needle || (categoryNeedle && entry.category === categoryNeedle) || (queryGroup && authorGroup === queryGroup);
-  }).map((entry) => entry.row).slice(0, MAX_BOOK_RESULTS);
+  }).map((entry) => entry.row);
 }
 
 function shouldUseSmartSearch(text, isGroup, botMentioned, replyTarget) {
@@ -4803,7 +4806,11 @@ function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf 
 }
 
 async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = false, token = "", editMessageId = null, mention = "", introIndex = null, prefetchedRows = null, formatRequest = "", chatType = "private", userId = null) {
-  const rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
+  let rows = prefetchedRows || (exact ? await searchExactBook(env, query) : await searchBooks(env, query));
+  if (sessionRowsNeedRehydrate(rows)) {
+    const entries = await loadBookSearchEntries(env);
+    rows = rehydrateSessionRows(rows, new Map(entries.map((entry) => [Number(entry.row.id), entry.row])));
+  }
   if (!rows.length) {
     const name = `<b>${escapeHtml(query)}</b>`;
     const fuzzy = await sendFuzzySuggestion(env, chatId, query, cleanup, mention, chatType);
@@ -4905,7 +4912,9 @@ async function sendSearch(env, chatId, query, cleanup = {}, exact = false, speak
     recordPopularSearch(env, { chat: { is_direct_messages: speaker?.chatType === "channel_dm" }, from: speaker?.user }, query)
       .catch((error) => console.error("Popular search record failed", error?.message || "unknown error"));
   }
-  const sessionRows = rows.slice(0, MAX_BOOK_RESULTS).map((row) => ({ id: row.id ?? null, chat_id: row.chat_id, author: row.author, title: row.title, category: row.category || "", link: row.link }));
+  // Ids only: a broad search can match most of the catalog, and full
+  // rows made the session payload grow with the result count.
+  const sessionRows = sessionRowRefs(rows);
   const storedQuery = JSON.stringify({ query, exact, mention, introIndex, formatRequest, rows: sessionRows, chatType: speaker?.chatType || "private" });
   searchSessionCache.set(token, storedQuery);
   if (searchSessionCache.size > 500) searchSessionCache.delete(searchSessionCache.keys().next().value);
