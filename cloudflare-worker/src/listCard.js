@@ -1,12 +1,11 @@
-// Pure layout helpers for Style C list cards (owner chose Style C,
-// mockup widget-d3a6ec4bb347, 2026-12-29): heading + sub, a full-width
-// follow button under the heading where relevant, then one line per
-// book — "1. title" with the title itself a tappable link — and one
-// compact action row (❤️ 1 … ❤️ 5) under the list, then the bottom
-// nav row. Rich blocks cannot put a callback button inline beside
-// paragraph text or inside a table cell (cells are inline formatting
-// only, buttons are their own block), so the numbered action row is
-// the closest faithful rendering of the mockup's right-hand ❤️.
+// Pure layout helpers for Style E list cards (owner chose Style E,
+// mockup widget-992fef94f2a5, 2026-12-29, after rejecting the Style C
+// rendering): heading + sub, a full-width follow button under the
+// heading where relevant, then ONE button row per item — a wide
+// [📖 <title>] read button with a small [❤️/💔/🗑️/❌/🔔] action
+// button beside it — then the bottom nav row. No numbered text list,
+// no divider, no category line. Rich button width follows content,
+// so the icon-only action stays small next to the wide title.
 
 export const LIST_DIVIDER = "────────────────";
 
@@ -16,67 +15,64 @@ export function numberedListText(labels, startNumber = 1) {
     .join("\n");
 }
 
-// Book label: author searches repeat no author and no 🏷️ category line
-// (the clutter the owner rejected); mixed results keep "title — author"
-// so entries stay distinguishable.
+// Book label: author searches repeat no author and no 🏷️ category
+// (the clutter the owner rejected); mixed results keep
+// "title — author" so entries stay distinguishable.
 export function bookListLabel(book, { authorOnly = false } = {}) {
   const title = String(book?.title || "ခေါင်းစဉ်မရှိ");
   const author = String(book?.author || "").trim();
   return authorOnly || !author ? title : `${title} — ${author}`;
 }
 
-// One paragraph block holding the whole numbered list. Items with a
-// url render their label as a RichText url entity (tappable title);
-// an optional sub line (popular counts, author book counts) sits
-// under its item. Global numbering is the caller's numbers, so page 2
-// keeps 6..10.
-export function richListBlock(items) {
-  const list = Array.isArray(items) ? items : [];
-  if (!list.length) return null;
-  const text = [];
-  list.forEach((item, index) => {
-    if (index) text.push("\n");
-    text.push(`${item.number}. `);
-    text.push(item.url
-      ? { type: "url", text: String(item.label || ""), url: String(item.url) }
-      : String(item.label || ""));
-    if (item.sub) text.push(`\n   ${item.sub}`);
-  });
-  return { type: "paragraph", text };
+// Button text cap: long titles truncate with … so the row stays
+// usable on a phone. Code-point slice keeps Myanmar marks with
+// their base as far as plain slicing allows.
+export function truncateButtonText(text, max = 60) {
+  const chars = [...String(text || "")];
+  if (chars.length <= max) return chars.join("");
+  return `${chars.slice(0, max - 1).join("").trimEnd()}…`;
 }
 
-export function pushRichList(blocks, items) {
-  const block = richListBlock(items);
-  if (block) blocks.push(block);
+// One Style E row: wide label button (read link when url, else its
+// callback, else an inert "noop" the callback handler answers
+// silently) plus the small icon action when the surface has one
+// (Channel DM shelf/follow/remove/cancel; group/Bot DM rows are the
+// wide button alone, full width).
+export function itemRowButtons(item) {
+  const wide = { text: truncateButtonText(item?.label) };
+  if (item?.url) wide.url = String(item.url);
+  else wide.callback_data = item?.callback || "noop";
+  const row = [wide];
+  if (item?.actionIcon && item?.actionCallback) {
+    row.push({ text: item.actionIcon, callback_data: item.actionCallback });
+  }
+  return row;
+}
+
+export function shelfItemAction(saved, callback) {
+  return callback ? { actionIcon: saved ? "💔" : "❤️", actionCallback: callback } : {};
+}
+
+// Rich blocks for the item rows; an optional sub line (popular
+// counts, /missing stats) sits small above its row.
+export function pushRichItems(blocks, items) {
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.sub) blocks.push({ type: "paragraph", text: String(item.sub) });
+    blocks.push({ type: "buttons", align: "left", buttons: itemRowButtons(item) });
+  }
   return blocks;
 }
 
-// HTML fallback lines mirroring the Rich list; caller escapes
-// label/sub first, the helper escapes the href.
-export function htmlListLines(items) {
-  return (Array.isArray(items) ? items : []).flatMap((item) => {
-    const href = item.url ? String(item.url).replaceAll("&", "&amp;").replaceAll('"', "&quot;") : "";
-    const label = href ? `<a href="${href}">${item.label}</a>` : item.label;
-    const lines = [`${item.number}. ${label}`];
-    if (item.sub) lines.push(`   ${item.sub}`);
-    return lines;
-  });
+// HTML fallback mirrors the same rows as inline_keyboard rows; sub
+// lines go into the message text (caller escapes them).
+export function htmlItemRows(items) {
+  return (Array.isArray(items) ? items : []).map((item) => itemRowButtons(item));
 }
 
-// Compact numbered action row under the list: ❤️ 1 … ❤️ 5 (or
-// 🗑️/❌/🔔/🔕 per surface). Actions without a callback drop out, so
-// group/Bot DM lists simply have no row.
-export function numberedActionButtons(actions) {
-  return (Array.isArray(actions) ? actions : [])
-    .filter((action) => action?.callback)
-    .map((action) => ({
-      text: `${action.icon} ${action.number}`,
-      callback_data: action.callback,
-    }));
-}
-
-export function shelfAction(saved, number, callback) {
-  return callback ? { icon: saved ? "💔" : "❤️", number, callback } : null;
+export function htmlItemSubLines(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((item) => item?.sub)
+    .map((item) => item.sub);
 }
 
 // Bottom row from the mockup: ⬅️ အရင် / နောက် ➡️ / 🏠 Menu, each part

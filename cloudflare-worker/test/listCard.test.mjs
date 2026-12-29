@@ -2,16 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   bookListLabel,
-  htmlListLines,
+  htmlItemRows,
+  htmlItemSubLines,
+  itemRowButtons,
   navButtonsRow,
-  numberedActionButtons,
   numberedListText,
-  pushRichList,
+  pushRichItems,
   pushRichRow,
   resolveListChatType,
   richButtonRow,
-  richListBlock,
-  shelfAction,
+  shelfItemAction,
+  truncateButtonText,
 } from "../src/listCard.js";
 
 test("numbered list text keeps global numbering on page 2", () => {
@@ -27,57 +28,56 @@ test("author search labels carry no author repeat and no category", () => {
   assert.equal(bookListLabel({ title: "x" }), "x");
 });
 
-test("Style C rich list: one paragraph, numbered title links, sub lines", () => {
-  const block = richListBlock([
-    { number: 6, label: "ငှက်ကလေး", url: "https://t.me/a", sub: "❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်" },
-    { number: 7, label: "စာအုပ် — စာရေးသူ" },
-  ]);
-  assert.equal(block.type, "paragraph");
-  assert.deepEqual(block.text, [
-    "6. ",
-    { type: "url", text: "ငှက်ကလေး", url: "https://t.me/a" },
-    "\n   ❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်",
-    "\n",
-    "7. ",
-    "စာအုပ် — စာရေးသူ",
-  ]);
-  assert.equal(richListBlock([]), null);
+test("Style E row: wide 📖 title link beside small ❤️/💔 action", () => {
+  assert.deepEqual(
+    itemRowButtons({
+      label: "📖 အင်နာကာရီနီနာ",
+      url: "https://t.me/a",
+      ...shelfItemAction(false, "shelf:toggle:11:qabc.1"),
+    }),
+    [
+      { text: "📖 အင်နာကာရီနီနာ", url: "https://t.me/a" },
+      { text: "❤️", callback_data: "shelf:toggle:11:qabc.1" },
+    ],
+  );
+  assert.equal(
+    itemRowButtons({ label: "📖 x", url: "https://t.me/a", ...shelfItemAction(true, "shelf:toggle:11") })[1].text,
+    "💔",
+  );
+  // Group/Bot DM: wide button alone, full width.
+  assert.deepEqual(itemRowButtons({ label: "📖 x", url: "https://t.me/a" }),
+    [{ text: "📖 x", url: "https://t.me/a" }]);
+  // No link (requests/authors): inert wide button + action.
+  assert.deepEqual(
+    itemRowButtons({ label: "🔔 ဂျူး", actionIcon: "❌", actionCallback: "miss:cancel:3:list0" }),
+    [
+      { text: "🔔 ဂျူး", callback_data: "noop" },
+      { text: "❌", callback_data: "miss:cancel:3:list0" },
+    ],
+  );
+  assert.deepEqual(shelfItemAction(false, ""), {});
+});
+
+test("long titles truncate with … inside the button cap", () => {
+  const long = `📖 ${"က".repeat(100)}`;
+  const text = truncateButtonText(long);
+  assert.equal([...text].length, 60);
+  assert.ok(text.endsWith("…"));
+  assert.equal(truncateButtonText("📖 မျှော်"), "📖 မျှော်");
+});
+
+test("Style E rich blocks: one buttons row per item, sub above its row", () => {
   const blocks = [];
-  pushRichList(blocks, [{ number: 1, label: "a", url: "https://t.me/a" }]);
-  assert.equal(blocks.length, 1);
-});
-
-test("Style C action row: numbered ❤️/💔/🗑️/❌/🔔, missing drops out", () => {
-  assert.deepEqual(
-    numberedActionButtons([
-      shelfAction(false, 6, "shelf:toggle:11:qabc.1"),
-      shelfAction(true, 7, "shelf:toggle:12:qabc.1"),
-      null,
-      { icon: "🗑️", number: 8, callback: "shelf:remove:13:1" },
-      { icon: "❌", number: 9, callback: "" },
-    ]),
-    [
-      { text: "❤️ 6", callback_data: "shelf:toggle:11:qabc.1" },
-      { text: "💔 7", callback_data: "shelf:toggle:12:qabc.1" },
-      { text: "🗑️ 8", callback_data: "shelf:remove:13:1" },
-    ],
-  );
-  assert.equal(shelfAction(false, 1, ""), null);
-  assert.deepEqual(numberedActionButtons([]), []);
-});
-
-test("html list lines mirror title links and escape href", () => {
-  assert.deepEqual(
-    htmlListLines([
-      { number: 6, label: "ငှက်ကလေး", url: "https://t.me/a?x=1&y=2", sub: "စာအုပ် ၃ အုပ်" },
-      { number: 7, label: "b" },
-    ]),
-    [
-      '6. <a href="https://t.me/a?x=1&amp;y=2">ငှက်ကလေး</a>',
-      "   စာအုပ် ၃ အုပ်",
-      "7. b",
-    ],
-  );
+  pushRichItems(blocks, [
+    { label: "📖 a", url: "https://t.me/a", sub: "❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်", actionIcon: "❤️", actionCallback: "shelf:toggle:1:p0" },
+    { label: "📖 b", url: "https://t.me/b" },
+  ]);
+  assert.deepEqual(blocks.map((b) => b.type), ["paragraph", "buttons", "buttons"]);
+  assert.equal(blocks[1].buttons.length, 2);
+  assert.equal(blocks[2].buttons.length, 1);
+  assert.deepEqual(htmlItemRows([{ label: "📖 a", url: "https://t.me/a" }]),
+    [[{ text: "📖 a", url: "https://t.me/a" }]]);
+  assert.deepEqual(htmlItemSubLines([{ sub: "s1" }, {}, { sub: "s2" }]), ["s1", "s2"]);
 });
 
 test("bottom nav row matches mockup labels and omits missing routes", () => {
@@ -90,14 +90,13 @@ test("bottom nav row matches mockup labels and omits missing routes", () => {
 });
 
 test("rich row block holds the whole row in one buttons block", () => {
-  const row = numberedActionButtons([shelfAction(false, 1, "shelf:toggle:1")]);
-  const block = richButtonRow(row);
+  const block = richButtonRow([{ text: "🏠 Menu", callback_data: "menu:home" }]);
   assert.equal(block.type, "buttons");
   assert.equal(block.buttons.length, 1);
   assert.equal(richButtonRow([]), null);
   const blocks = [];
   pushRichRow(blocks, []);
-  pushRichRow(blocks, row);
+  pushRichRow(blocks, [{ text: "🏠 Menu", callback_data: "menu:home" }]);
   assert.equal(blocks.length, 1);
 });
 
@@ -114,7 +113,7 @@ test("pagination keeps stored Channel DM context on page 2+", () => {
   assert.equal(resolveListChatType("bogus", ""), "private");
 });
 
-test("pagination surfaces carry their render context (source regression)", async () => {
+test("pagination surfaces carry context; Style E everywhere (source regression)", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("../src/index.js", import.meta.url), "utf8");
   // Search session stores chatType; page callback resolves stored first.
@@ -126,7 +125,9 @@ test("pagination surfaces carry their render context (source regression)", async
   assert.ok(source.includes("catalog:(authors|books):(\\d+)(:d)?"));
   // Every callback refreshes runtime settings before rendering.
   assert.ok(source.includes("async function handleCallback(env, query) {\n  await refreshRuntimeSettings(env)"));
-  // Style C everywhere: no Style A per-item divider rows remain.
-  assert.ok(!source.includes("pushRichItem"));
-  assert.ok(source.includes("pushRichList(blocks, visible.map"));
+  // Style E everywhere: no Style A/C list rendering remains.
+  assert.ok(!source.includes("pushRichItem("));
+  assert.ok(!source.includes("pushRichList"));
+  assert.ok(!source.includes("numberedActionButtons"));
+  assert.ok(source.includes("pushRichItems(blocks, visible.map"));
 });
