@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  LIST_DIVIDER,
-  actionButton,
   bookListLabel,
-  htmlItemLines,
-  itemButtonsRow,
+  htmlListLines,
   navButtonsRow,
+  numberedActionButtons,
   numberedListText,
-  pushRichItem,
+  pushRichList,
   pushRichRow,
-  readButton,
+  resolveListChatType,
   richButtonRow,
-  richItemBlocks,
-  shelfButton,
+  richListBlock,
+  shelfAction,
 } from "../src/listCard.js";
 
 test("numbered list text keeps global numbering on page 2", () => {
@@ -29,59 +27,57 @@ test("author search labels carry no author repeat and no category", () => {
   assert.equal(bookListLabel({ title: "x" }), "x");
 });
 
-test("per-book row is [📖 ဖတ်ရန်][❤️ သိမ်းမယ်], saved shows 💔 ဖယ်မယ်", () => {
+test("Style C rich list: one paragraph, numbered title links, sub lines", () => {
+  const block = richListBlock([
+    { number: 6, label: "ငှက်ကလေး", url: "https://t.me/a", sub: "❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်" },
+    { number: 7, label: "စာအုပ် — စာရေးသူ" },
+  ]);
+  assert.equal(block.type, "paragraph");
+  assert.deepEqual(block.text, [
+    "6. ",
+    { type: "url", text: "ငှက်ကလေး", url: "https://t.me/a" },
+    "\n   ❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်",
+    "\n",
+    "7. ",
+    "စာအုပ် — စာရေးသူ",
+  ]);
+  assert.equal(richListBlock([]), null);
+  const blocks = [];
+  pushRichList(blocks, [{ number: 1, label: "a", url: "https://t.me/a" }]);
+  assert.equal(blocks.length, 1);
+});
+
+test("Style C action row: numbered ❤️/💔/🗑️/❌/🔔, missing drops out", () => {
   assert.deepEqual(
-    itemButtonsRow([readButton("https://t.me/a"), shelfButton(false, "shelf:toggle:11:qabc.0")]),
+    numberedActionButtons([
+      shelfAction(false, 6, "shelf:toggle:11:qabc.1"),
+      shelfAction(true, 7, "shelf:toggle:12:qabc.1"),
+      null,
+      { icon: "🗑️", number: 8, callback: "shelf:remove:13:1" },
+      { icon: "❌", number: 9, callback: "" },
+    ]),
     [
-      { text: "📖 ဖတ်ရန်", url: "https://t.me/a" },
-      { text: "❤️ သိမ်းမယ်", callback_data: "shelf:toggle:11:qabc.0" },
+      { text: "❤️ 6", callback_data: "shelf:toggle:11:qabc.1" },
+      { text: "💔 7", callback_data: "shelf:toggle:12:qabc.1" },
+      { text: "🗑️ 8", callback_data: "shelf:remove:13:1" },
     ],
   );
-  assert.equal(shelfButton(true, "shelf:toggle:11:qabc.0").text, "💔 ဖယ်မယ်");
-  // Group/Bot DM: read button only, missing link drops out.
-  assert.deepEqual(itemButtonsRow([readButton("https://t.me/a"), null]), [
-    { text: "📖 ဖတ်ရန်", url: "https://t.me/a" },
-  ]);
-  assert.equal(readButton(""), null);
-  assert.equal(shelfButton(false, ""), null);
+  assert.equal(shelfAction(false, 1, ""), null);
+  assert.deepEqual(numberedActionButtons([]), []);
 });
 
-test("action buttons carry full Style A labels", () => {
-  assert.deepEqual(actionButton("❌ ပယ်ဖျက်မယ်", "miss:cancel:9:list0"),
-    { text: "❌ ပယ်ဖျက်မယ်", callback_data: "miss:cancel:9:list0" });
-  assert.equal(actionButton("🗑️ ဖြုတ်မယ်", "author:remove:4:1").text, "🗑️ ဖြုတ်မယ်");
-  assert.equal(actionButton("🗑️ ပယ်မယ်", "miss:dismiss:t").text, "🗑️ ပယ်မယ်");
-  assert.equal(actionButton("🔔 စောင့်ကြည့်မယ်", "author:toggle:1:a0").text, "🔔 စောင့်ကြည့်မယ်");
-  assert.equal(actionButton("🔕 ဖြုတ်မယ်", "author:toggle:1:a0").text, "🔕 ဖြုတ်မယ်");
-  assert.equal(actionButton("🗑️ ဖယ်မယ်", ""), null);
-});
-
-test("rich item is divider + numbered label + sub, then its button row", () => {
-  const blocks = richItemBlocks({
-    number: 6,
-    label: "ငှက်ကလေး",
-    sub: "❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်",
-    buttons: [readButton("https://t.me/a"), shelfButton(true, "shelf:toggle:9:h1")],
-  });
-  assert.equal(blocks.length, 2);
-  assert.equal(blocks[0].type, "paragraph");
-  assert.equal(blocks[0].text, `${LIST_DIVIDER}\n6. ငှက်ကလေး\n❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်`);
-  assert.equal(blocks[1].type, "buttons");
-  assert.deepEqual(blocks[1].buttons.map((b) => b.text), ["📖 ဖတ်ရန်", "💔 ဖယ်မယ်"]);
-  // No buttons: text block only, page-2 numbering preserved.
-  const textOnly = richItemBlocks({ number: 10, label: "x" });
-  assert.equal(textOnly.length, 1);
-  assert.ok(textOnly[0].text.endsWith("10. x"));
-  const all = [];
-  pushRichItem(all, { number: 1, label: "a", buttons: [readButton("https://t.me/a")] });
-  pushRichItem(all, { number: 2, label: "b", buttons: [] });
-  assert.equal(all.length, 3);
-});
-
-test("html item lines mirror divider + bold label + sub", () => {
-  assert.deepEqual(htmlItemLines({ number: 7, label: "ငှက်ကလေး", sub: "စာအုပ် ၃ အုပ်" }),
-    [LIST_DIVIDER, "<b>7. ငှက်ကလေး</b>", "စာအုပ် ၃ အုပ်"]);
-  assert.deepEqual(htmlItemLines({ number: 1, label: "a" }), [LIST_DIVIDER, "<b>1. a</b>"]);
+test("html list lines mirror title links and escape href", () => {
+  assert.deepEqual(
+    htmlListLines([
+      { number: 6, label: "ငှက်ကလေး", url: "https://t.me/a?x=1&y=2", sub: "စာအုပ် ၃ အုပ်" },
+      { number: 7, label: "b" },
+    ]),
+    [
+      '6. <a href="https://t.me/a?x=1&amp;y=2">ငှက်ကလေး</a>',
+      "   စာအုပ် ၃ အုပ်",
+      "7. b",
+    ],
+  );
 });
 
 test("bottom nav row matches mockup labels and omits missing routes", () => {
@@ -94,13 +90,43 @@ test("bottom nav row matches mockup labels and omits missing routes", () => {
 });
 
 test("rich row block holds the whole row in one buttons block", () => {
-  const row = itemButtonsRow([readButton("https://t.me/a"), shelfButton(false, "shelf:toggle:1")]);
+  const row = numberedActionButtons([shelfAction(false, 1, "shelf:toggle:1")]);
   const block = richButtonRow(row);
   assert.equal(block.type, "buttons");
-  assert.equal(block.buttons.length, 2);
+  assert.equal(block.buttons.length, 1);
   assert.equal(richButtonRow([]), null);
   const blocks = [];
   pushRichRow(blocks, []);
   pushRichRow(blocks, row);
   assert.equal(blocks.length, 1);
+});
+
+// Regression (owner video 2026-12-29): Channel DM search page 2 lost
+// ❤️/🔔/🏠 Menu because the callback message omitted the DM flag and
+// topic, so pagination re-rendered as a private chat. The chat type
+// stored with the list must win over that broken detection.
+test("pagination keeps stored Channel DM context on page 2+", () => {
+  assert.equal(resolveListChatType("channel_dm", "private"), "channel_dm");
+  assert.equal(resolveListChatType("channel_dm", "channel"), "channel_dm");
+  assert.equal(resolveListChatType("group", "private"), "group");
+  assert.equal(resolveListChatType("", "channel_dm"), "channel_dm");
+  assert.equal(resolveListChatType(undefined, "private"), "private");
+  assert.equal(resolveListChatType("bogus", ""), "private");
+});
+
+test("pagination surfaces carry their render context (source regression)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/index.js", import.meta.url), "utf8");
+  // Search session stores chatType; page callback resolves stored first.
+  assert.ok(source.includes('chatType: speaker?.chatType || "private"'));
+  assert.ok(source.includes("resolveListChatType(storedChatType, searchChatType(message))"));
+  // Catalog/category nav callbacks carry the Channel DM flag.
+  assert.ok(source.includes('catalog:${kind}:${safePage + 1}${shelf ? ":d" : ""}'));
+  assert.ok(source.includes('cat:${safePage + 1}${chatType === "channel_dm" ? ":d" : ""}'));
+  assert.ok(source.includes("catalog:(authors|books):(\\d+)(:d)?"));
+  // Every callback refreshes runtime settings before rendering.
+  assert.ok(source.includes("async function handleCallback(env, query) {\n  await refreshRuntimeSettings(env)"));
+  // Style C everywhere: no Style A per-item divider rows remain.
+  assert.ok(!source.includes("pushRichItem"));
+  assert.ok(source.includes("pushRichList(blocks, visible.map"));
 });
