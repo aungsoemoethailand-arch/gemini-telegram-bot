@@ -21,7 +21,7 @@ export const SETTINGS_CATEGORIES = [
   {
     id: "channel",
     title: "❤️ Channel DM",
-    keys: ["channel_menu", "morning"],
+    keys: ["channel_menu", "author_follow", "morning"],
   },
   {
     id: "look",

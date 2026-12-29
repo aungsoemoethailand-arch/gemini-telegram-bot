@@ -11,6 +11,7 @@ import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForComman
 import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
 import { MISSING_PROMPT_TTL_SECONDS, SPAM_STRIKE_DECAY_SECONDS, callbackRateDecision, capSearchQuery, missingPromptExpired, missingRequestCapDecision, morningGreetingWindowOpen, parseMuteSecondsValidated } from "./yellowFixes.js";
 import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery.js";
+import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, authorFollowCapDecision, isAuthorFollowMatch, parseAuthorFollowCallback, planAuthorNotifications } from "./authorFollow.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -556,6 +557,7 @@ const BOT_SETTING_DEFS = [
   ["channel_menu", "❤️ Channel DM Menu + စာအုပ်စင်", "CHANNEL_MENU_ENABLED"],
   ["missing_notify", "🔔 တောင်းထားတဲ့စာအုပ် အသိပေးစနစ်", "MISSING_NOTIFY_ENABLED"],
   ["group_search", "👥 Group ထဲ စာအုပ်ရှာခွင့်", "GROUP_SEARCH_ENABLED"],
+  ["author_follow", "👤 စာရေးဆရာ စောင့်ကြည့်စနစ်", "AUTHOR_FOLLOW_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -608,6 +610,10 @@ function memberTagsEnabled(env) {
 
 function missingNotifyEnabled(env) {
   return runtimeSetting(env, "missing_notify", settingDefault(env, "MISSING_NOTIFY_ENABLED"));
+}
+
+function authorFollowEnabled(env) {
+  return runtimeSetting(env, "author_follow", settingDefault(env, "AUTHOR_FOLLOW_ENABLED"));
 }
 
 // Apply the earned tag in Telegram and record it as applied. Throws on failure
@@ -2483,15 +2489,21 @@ async function saveRecords(env, chatId, messageId, records, rawText, options = {
   bookSearchEntriesCache = null;
   bookRowsCacheAt = 0;
   if (options.notifyMissing && records.length) {
+    const imported = records.map((record) => ({
+      author: record.author || "",
+      title: record.title || "",
+      category: normalizeBookCategory(record.category || ""),
+      link: record.link || messageLink(chatId, messageId),
+    }));
     try {
-      await notifyMissingForRecords(env, records.map((record) => ({
-        author: record.author || "",
-        title: record.title || "",
-        category: normalizeBookCategory(record.category || ""),
-        link: record.link || messageLink(chatId, messageId),
-      })));
+      await notifyMissingForRecords(env, imported);
     } catch (error) {
       console.error("Missing request notification failed", error?.message || "unknown error");
+    }
+    try {
+      await notifyAuthorFollowersForRecords(env, imported);
+    } catch (error) {
+      console.error("Author follow notification failed", error?.message || "unknown error");
     }
   }
   if (statements.length) await syncPendingGitHub(env);
@@ -3284,6 +3296,293 @@ async function notifyMissingForRecords(env, records) {
   return notified;
 }
 
+
+// ---- Author Follow (Channel DM only) ----
+// Follow buttons appear only where author identity is certain (author
+// search results, a single-book result, catalog authors page) and always
+// derive the author from a catalog book row. New-book notification matches
+// the exact normalized author key or an alias-group member key — never fuzzy.
+
+async function authorCandidateKeys(env, author) {
+  const authorKey = normalize(author || "");
+  if (!authorKey) return [];
+  const keys = new Set([authorKey]);
+  try {
+    const aliases = await loadAuthorAliasData(env);
+    const linked = aliases.byKey.get(authorKey);
+    if (linked) {
+      for (const row of aliases.membersByGroup.get(String(linked.group_id)) || []) {
+        keys.add(String(row.alias_key || normalize(row.alias_name)));
+      }
+    }
+  } catch (error) {
+    console.log("Author alias lookup for follow skipped", error?.message || "unknown error");
+  }
+  return [...keys].filter(Boolean);
+}
+
+async function authorFollowRows(env, userId, candidateKeys) {
+  if (!userId || !candidateKeys.length) return [];
+  try {
+    const rows = await env.DB.prepare(
+      `SELECT id,author_key,author_display FROM author_follows
+       WHERE user_id=? AND author_key IN (${candidateKeys.map(() => "?").join(",")})`
+    ).bind(String(userId), ...candidateKeys).all();
+    return rows.results || [];
+  } catch (error) {
+    console.log("Author follow lookup skipped", error?.message || "unknown error");
+    return [];
+  }
+}
+
+// Follow button for a search/catalog surface, or null when the feature or
+// the Channel DM menu is off. `context` re-renders the same page in place.
+async function authorFollowButton(env, userId, book, context = "") {
+  if (!book?.id || !String(book.author || "").trim()) return null;
+  if (!channelMenuEnabled(env) || !authorFollowEnabled(env)) return null;
+  const candidateKeys = await authorCandidateKeys(env, book.author);
+  const following = (await authorFollowRows(env, userId, candidateKeys)).length > 0;
+  return {
+    text: authorFollowButtonLabel(book.author, following),
+    callback_data: `author:toggle:${book.id}${context ? `:${context}` : ""}`,
+  };
+}
+
+async function sendAuthorFollowList(env, message, userId, page = 0, editMessageId = null) {
+  const extra = directMessageExtra(message);
+  const rows = await env.DB.prepare(
+    `SELECT id,author_display,created_at FROM author_follows
+     WHERE user_id=? ORDER BY created_at DESC, id DESC`
+  ).bind(String(userId)).all();
+  const all = rows.results || [];
+  const { page: safePage, pageCount, total, items } = shelfPage(all, page, 5);
+  const blocks = [{ type: "heading", size: 2, text: `👤 စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ (${total} ဦး)` }];
+  const fallbackLines = [`👤 <b>စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ (${total} ဦး)</b>`];
+  const fallbackButtons = [];
+  if (!total) {
+    blocks.push({ type: "paragraph", text: "စောင့်ကြည့်ထားတဲ့ စာရေးဆရာ မရှိသေးပါဘူးရှင်။ စာရေးဆရာနာမည် ရှာတွေ့တဲ့အခါ “🔔 စာအုပ်အသစ် ရရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ စောင့်ကြည့်ထားနိုင်ပါတယ်။" });
+    fallbackLines.push("\nစောင့်ကြည့်ထားတဲ့ စာရေးဆရာ မရှိသေးပါဘူးရှင်။");
+  } else {
+    blocks.push({ type: "paragraph", text: `စာအုပ်အသစ် တင်လိုက်ရင် ဒီ Channel Direct Message မှာပဲ အသိပေးပါမယ်ရှင်။\nစာမျက်နှာ ${safePage + 1}/${pageCount}` });
+    fallbackLines.push(`စာမျက်နှာ ${safePage + 1}/${pageCount}`);
+    items.forEach((row, index) => {
+      const number = safePage * 5 + index + 1;
+      const name = String(row.author_display || "စာရေးဆရာ");
+      blocks.push({ type: "paragraph", text: `${number}. ${name}` });
+      const removeButton = { text: `🗑️ ဖြုတ်မယ် — ${name.slice(0, 40)}`, callback_data: `author:remove:${row.id}:${safePage}` };
+      blocks.push({ type: "buttons", align: "left", buttons: [removeButton] });
+      fallbackLines.push(`\n<b>${number}. ${escapeHtml(name)}</b>`);
+      fallbackButtons.push([removeButton]);
+    });
+    if (pageCount > 1) {
+      const nav = [];
+      if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `menu:authors:${safePage - 1}` });
+      if (safePage < pageCount - 1) nav.push({ text: "ရှေ့ဆက် ➡️", callback_data: `menu:authors:${safePage + 1}` });
+      blocks.push({ type: "buttons", align: "center", buttons: nav });
+      fallbackButtons.push(nav);
+    }
+  }
+  const homeButton = { text: "🏠 Menu ပြန်သွားမယ်", callback_data: "menu:home" };
+  blocks.push({ type: "buttons", align: "center", buttons: [homeButton] });
+  fallbackButtons.push([homeButton]);
+  if (richSearchEnabled(env, "channel_dm")) {
+    try {
+      return editMessageId
+        ? await editRichMessage(env, message.chat.id, editMessageId, { blocks, is_rtl: false })
+        : await sendRichMessage(env, message.chat.id, { blocks, is_rtl: false }, extra);
+    } catch (error) {
+      console.error("Rich author follow list failed; using HTML fallback", error?.message || "unknown error");
+    }
+  }
+  const payload = { ...extra, reply_markup: { inline_keyboard: fallbackButtons } };
+  return editMessageId
+    ? editMessage(env, message.chat.id, editMessageId, fallbackLines.join("\n"), payload)
+    : sendMessage(env, message.chat.id, fallbackLines.join("\n"), payload);
+}
+
+async function handleAuthorFollowCallback(env, query, parsed) {
+  const message = query.message;
+  const answer = (text) => telegram(env, "answerCallbackQuery", {
+    callback_query_id: query.id,
+    ...(text ? { text } : {}),
+  }).catch(() => {});
+  await refreshRuntimeSettings(env).catch(() => {});
+  if (!isChannelDirectMessage(message) || !query.from?.id || query.from.is_bot) {
+    await answer("ဒီခလုတ်ကို Channel Direct Message မှာပဲ သုံးနိုင်ပါတယ်ရှင်။");
+    return null;
+  }
+  if (await isBotUserBlocked(env, query.from)) {
+    await answer();
+    return null;
+  }
+  if (!channelMenuEnabled(env) || !authorFollowEnabled(env)) {
+    await answer("စာရေးဆရာ စောင့်ကြည့်စနစ်ကို ခဏ ပိတ်ထားပါတယ်ရှင်။");
+    return null;
+  }
+  const userId = String(query.from.id);
+  const editId = message.message_id;
+  if (parsed.kind === "list") {
+    await answer();
+    return sendAuthorFollowList(env, message, userId, parsed.page, editId).catch(() => null);
+  }
+  if (parsed.kind === "remove") {
+    await env.DB.prepare("DELETE FROM author_follows WHERE id=? AND user_id=?")
+      .bind(parsed.followId, userId).run();
+    await answer("စောင့်ကြည့်တာ ဖြုတ်လိုက်ပါပြီရှင်");
+    return sendAuthorFollowList(env, message, userId, parsed.page, editId).catch(() => null);
+  }
+  if (parsed.kind === "toggle") {
+    const book = await env.DB.prepare("SELECT id,author,title FROM books WHERE id=?").bind(parsed.bookId).first();
+    if (!book || !String(book.author || "").trim()) {
+      await answer("ဒီစာရေးဆရာကို catalog ထဲမှာ မတွေ့တော့ပါဘူးရှင်။");
+      return null;
+    }
+    const candidateKeys = await authorCandidateKeys(env, book.author);
+    const existing = await authorFollowRows(env, userId, candidateKeys);
+    if (existing.length) {
+      await env.DB.prepare(
+        `DELETE FROM author_follows WHERE user_id=? AND author_key IN (${candidateKeys.map(() => "?").join(",")})`
+      ).bind(userId, ...candidateKeys).run();
+      await answer(`🔕 ${book.author} စောင့်ကြည့်တာ ဖြုတ်လိုက်ပါပြီရှင်`);
+    } else {
+      const countRow = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM author_follows WHERE user_id=?"
+      ).bind(userId).first();
+      if (!authorFollowCapDecision({ count: Number(countRow?.n || 0) }).allowed) {
+        await answer("စောင့်ကြည့်ထားတာ အဦး ၅၀ ပြည့်နေပါပြီရှင်။ Menu > 👤 စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ ကနေ မလိုတာတွေ ဖြုတ်ပြီးမှ ထပ်စောင့်ကြည့်ပေးပါနော်။");
+        return null;
+      }
+      const topicId = directMessageExtra(message).direct_messages_topic_id ?? null;
+      await env.DB.prepare(
+        `INSERT INTO author_follows(user_id,author_key,author_display,chat_id,topic_id,created_at)
+         VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,author_key) DO NOTHING`
+      ).bind(userId, normalize(book.author), String(book.author).trim(),
+        String(message.chat.id), topicId, Math.floor(Date.now() / 1000)).run();
+      await answer(`🔔 ${book.author} စာအုပ်အသစ် ရရင် အကြောင်းကြားပါမယ်ရှင်`);
+    }
+    // Re-render the same page in place so the label flips; edit failure
+    // sends nothing new (a re-tap simply toggles again, never duplicates).
+    if (parsed.context === "a") {
+      return catalogPage(env, message.chat.id, "authors", parsed.contextValue || 0, {}, editId, "channel_dm", userId)
+        .catch(() => null);
+    }
+    if (parsed.context === "q" && parsed.contextToken) {
+      const cached = searchSessionCache.get(parsed.contextToken);
+      const session = cached ? { query: cached } : await env.DB.prepare(
+        "SELECT query FROM search_sessions WHERE token=? AND created_at>=?"
+      ).bind(parsed.contextToken, Math.floor(Date.now() / 1000) - 86400).first().catch(() => null);
+      if (!session) return null;
+      let stored;
+      try { stored = JSON.parse(String(session.query || "")); } catch { return null; }
+      return sendSearchPage(env, message.chat.id, stored.query, parsed.contextValue || 0,
+        directMessageExtra(message), Boolean(stored.exact), parsed.contextToken, editId,
+        stored.mention || "", stored.introIndex ?? null,
+        Array.isArray(stored.rows) ? stored.rows : null,
+        stored.formatRequest || "", "channel_dm", userId).catch(() => null);
+    }
+    return null;
+  }
+  await answer();
+  return null;
+}
+
+async function sendAuthorNewBookMessage(env, target, blocks, htmlText, link) {
+  const extra = target.topic_id != null ? { direct_messages_topic_id: target.topic_id } : {};
+  try {
+    if (richSearchEnabled(env, "channel_dm")) {
+      await sendRichMessage(env, target.chat_id, { blocks, is_rtl: false }, extra);
+      return true;
+    }
+    throw new Error("rich_disabled");
+  } catch (richError) {
+    try {
+      await sendMessage(env, target.chat_id, htmlText,
+        { ...extra, ...(link ? { reply_markup: { inline_keyboard: [[{ text: "📖 ဖတ်ရန်", url: String(link) }]] } } : {}) });
+      return true;
+    } catch (error) {
+      console.error("Author follow notification send failed", error?.message || "unknown error");
+      return false;
+    }
+  }
+}
+
+// New books by followed authors -> Channel DM only, exact author/alias
+// match, claim-first dedupe per user+book. Bulk imports: at most 5
+// individual messages per user per run, extras as one summary message.
+async function notifyAuthorFollowersForRecords(env, records) {
+  if (!authorFollowEnabled(env)) return 0;
+  const now = Math.floor(Date.now() / 1000);
+  const matches = [];
+  for (const book of records || []) {
+    if (!book?.title || !book?.author || isReviewRecord(book)) continue;
+    if (matches.length >= AUTHOR_NOTIFY_TOTAL_CAP) break;
+    const candidateKeys = await authorCandidateKeys(env, book.author);
+    if (!candidateKeys.length) continue;
+    const bookKey = authorBookKey(normalize(book.title), normalize(book.author));
+    if (!bookKey) continue;
+    const follows = await env.DB.prepare(
+      `SELECT user_id,author_key,author_display,chat_id,topic_id FROM author_follows
+       WHERE author_key IN (${candidateKeys.map(() => "?").join(",")})`
+    ).bind(...candidateKeys).all();
+    for (const follow of follows.results || []) {
+      if (!isAuthorFollowMatch(follow.author_key, candidateKeys)) continue;
+      if (matches.length >= AUTHOR_NOTIFY_TOTAL_CAP) break;
+      // Claim first so duplicate imports/edits can never notify twice.
+      const claim = await env.DB.prepare(
+        `INSERT INTO author_follow_notifications(user_id,book_key,author_key,notified_at)
+         VALUES(?,?,?,?) ON CONFLICT(user_id,book_key) DO NOTHING`
+      ).bind(String(follow.user_id), bookKey, String(follow.author_key), now).run();
+      if (Number(claim?.meta?.changes || 0) !== 1) continue;
+      matches.push({ ...follow, book_key: bookKey, book });
+    }
+  }
+  let sent = 0;
+  for (const plan of planAuthorNotifications(matches)) {
+    for (const match of plan.individual) {
+      const book = match.book;
+      const authorName = String(book.author || match.author_display || "");
+      const blocks = [
+        { type: "heading", size: 2, text: `🎉 ${authorName} စာအုပ်အသစ် ရပါပြီရှင်` },
+        { type: "paragraph", text: `📖 ${book.title} — ${authorName}${book.category ? `\n🏷️ ${book.category}` : ""}` },
+      ];
+      if (book.link) blocks.push({ type: "buttons", align: "left", buttons: [{ text: "📖 ဖတ်ရန်", url: String(book.link) }] });
+      const htmlText = `🎉 <b>${escapeHtml(authorName)} စာအုပ်အသစ် ရပါပြီရှင်</b>\n\n📖 <b>${escapeHtml(book.title)}</b> — ${escapeHtml(authorName)}${book.category ? `\n🏷️ ${escapeHtml(book.category)}` : ""}`;
+      const ok = await sendAuthorNewBookMessage(env, match, blocks, htmlText, book.link);
+      if (ok) sent += 1;
+      else {
+        // Release the claim so a later import/edit can retry this user.
+        await env.DB.prepare("DELETE FROM author_follow_notifications WHERE user_id=? AND book_key=?")
+          .bind(String(match.user_id), match.book_key).run().catch(() => {});
+      }
+      await sleep(100);
+    }
+    if (plan.summary.length) {
+      const target = plan.summary[0];
+      const listed = plan.summary.slice(0, 10);
+      const lines = listed.map((match) => `📖 ${match.book.title} — ${match.book.author}`);
+      if (plan.summary.length > listed.length) lines.push(`နောက်ထပ် ${plan.summary.length - listed.length} အုပ် ရှိပါသေးတယ်ရှင်။`);
+      const blocks = [
+        { type: "heading", size: 2, text: "🎉 စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ စာအုပ်အသစ် ရပါပြီရှင်" },
+        { type: "paragraph", text: lines.join("\n") },
+      ];
+      if (channelMenuEnabled(env)) {
+        blocks.push({ type: "buttons", align: "center", buttons: [{ text: "🏠 Menu", callback_data: "menu:home" }] });
+      }
+      const htmlText = `🎉 <b>စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ စာအုပ်အသစ် ရပါပြီရှင်</b>\n\n${lines.map(escapeHtml).join("\n")}`;
+      const ok = await sendAuthorNewBookMessage(env, target, blocks, htmlText, "");
+      if (ok) sent += 1;
+      else {
+        for (const match of plan.summary) {
+          await env.DB.prepare("DELETE FROM author_follow_notifications WHERE user_id=? AND book_key=?")
+            .bind(String(match.user_id), match.book_key).run().catch(() => {});
+        }
+      }
+      await sleep(100);
+    }
+  }
+  return sent;
+}
+
 // Cron safety net: exact-match pending requests against the whole catalog.
 // Covers failed notification sends and any import path that bypassed the
 // immediate notification. Fuzzy/near matches are never auto-notified.
@@ -3540,14 +3839,18 @@ function channelMenuEnabled(env) {
   return runtimeSetting(env, "channel_menu", settingDefault(env, "CHANNEL_MENU_ENABLED"));
 }
 
-function channelMenuButtons() {
-  return [
+function channelMenuButtons(env) {
+  const buttons = [
     { text: "🎲 စာအုပ်အမှတ်မထင် ရွေးပေးပါ", callback_data: "menu:random" },
     { text: "❤️ ကျွန်တော့်စာအုပ်စင်", callback_data: "menu:shelf:0" },
     { text: "🔥 လူကြိုက်များစာအုပ်များ", callback_data: "menu:popular" },
     { text: "🔔 တောင်းထားတဲ့စာအုပ်များ", callback_data: "menu:requests" },
-    { text: "📱 App အသုံးပြုနည်း", callback_data: "menu:apphelp" },
   ];
+  if (!env || authorFollowEnabled(env)) {
+    buttons.push({ text: "👤 စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ", callback_data: "menu:authors" });
+  }
+  buttons.push({ text: "📱 App အသုံးပြုနည်း", callback_data: "menu:apphelp" });
+  return buttons;
 }
 
 function menuHomeButton() {
@@ -3559,7 +3862,7 @@ async function sendChannelMenu(env, message, editMessageId = null) {
   const blocks = [
     { type: "heading", size: 2, text: "မင်္ဂလာပါရှင် 🙏" },
     { type: "paragraph", text: "စာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည် ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်ရှင်။ ဒါမှမဟုတ် အောက်က ခလုတ်တွေ နှိပ်ပါနော်။" },
-    ...channelMenuButtons().map((button) => ({ type: "buttons", align: "center", buttons: [button] })),
+    ...channelMenuButtons(env).map((button) => ({ type: "buttons", align: "center", buttons: [button] })),
   ];
   if (richSearchEnabled(env, "channel_dm")) {
     try {
@@ -3571,7 +3874,7 @@ async function sendChannelMenu(env, message, editMessageId = null) {
     }
   }
   const text = "<b>မင်္ဂလာပါရှင် 🙏</b>\n\nစာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည် ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်ရှင်။ ဒါမှမဟုတ် အောက်က ခလုတ်တွေ နှိပ်ပါနော်။";
-  const payload = { ...extra, reply_markup: { inline_keyboard: channelMenuButtons().map((button) => [button]) } };
+  const payload = { ...extra, reply_markup: { inline_keyboard: channelMenuButtons(env).map((button) => [button]) } };
   return editMessageId
     ? editMessage(env, message.chat.id, editMessageId, text, payload)
     : sendMessage(env, message.chat.id, text, payload);
@@ -4266,6 +4569,9 @@ function buildRichSearchMessage(query, rows, safePage, pageCount, followUp, form
       blocks.push({ type: "buttons", align: "left", buttons: [{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${ctx}` }] });
     }
   });
+  if (shelf?.followButton) {
+    blocks.push({ type: "buttons", align: "center", buttons: [shelf.followButton] });
+  }
   if (pageCount > 1) {
     const buttons = [];
     if (safePage > 0) buttons.push({ text: "⬅️ နောက်ပြန်", callback_data: `search:${token}:${safePage - 1}` });
@@ -4293,6 +4599,8 @@ function buildRichCatalogPage(kind, items, safePage, pageCount, pageSize, shelf 
     const number = safePage * pageSize + index + 1;
     if (kind === "authors") {
       blocks.push({ type: "paragraph", text: `${number}. ${String(row.author || "စာရေးသူမသိ")} — စာအုပ် ${row.count} အုပ်` });
+      const followButton = shelf?.followButtons?.get(index);
+      if (followButton) blocks.push({ type: "buttons", align: "left", buttons: [followButton] });
     } else {
       const title = String(row.title || "ခေါင်းစဉ်မရှိ");
       const details = `${number}. ${title}${row.author ? ` — ${row.author}` : ""}${row.category ? `\n🏷️ ${row.category}` : ""}`;
@@ -4342,6 +4650,18 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
   const shelf = chatType === "channel_dm" && userId && channelMenuEnabled(env)
     ? { savedIds: await savedBookIds(env, userId, visible.map((row) => row.id)), token }
     : null;
+  if (shelf) {
+    // Author Follow entry point: only when the author is certain — an
+    // author search, a single-book result, or results by one author.
+    const distinctAuthors = new Set(rows.map((row) => normalize(row.author)).filter(Boolean));
+    const representative = (authorOnly || rows.length === 1 || distinctAuthors.size === 1)
+      ? rows.find((row) => row.id && String(row.author || "").trim())
+      : null;
+    if (representative) {
+      shelf.followButton = await authorFollowButton(env, userId, representative,
+        token ? `q${token}.${safePage}` : "");
+    }
+  }
   const buttons = [];
   visible.forEach((row, index) => {
     const number = safePage * pageSize + index + 1;
@@ -4349,6 +4669,7 @@ async function sendSearchPage(env, chatId, query, page, cleanup = {}, exact = fa
     if (row.link) buttons.push([{ text: `📖 ${`${number}. ${row.title || "စာအုပ်"}`.slice(0, 58)}`, url: row.link }]);
     if (shelf && row.id) buttons.push([{ text: saveToggleLabel(shelf.savedIds.has(Number(row.id))), callback_data: `shelf:toggle:${row.id}${token ? `:q${token}.${safePage}` : ""}` }]);
   });
+  if (shelf?.followButton) buttons.push([shelf.followButton]);
   if (pageCount > 1) {
     const nav = [];
     if (safePage > 0) nav.push({ text: "⬅️ နောက်ပြန်", callback_data: `search:${token}:${safePage - 1}` });
@@ -4394,13 +4715,13 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
   const pageSize = chatType === "channel_dm" ? 5 : (["books", "authors"].includes(kind) ? 10 : BOOK_RESULTS_PER_PAGE);
   let items;
   if (kind === "authors") {
-    const rows = await env.DB.prepare("SELECT chat_id,author,title,category,link,is_review FROM books WHERE author<>'' ORDER BY author").all();
+    const rows = await env.DB.prepare("SELECT id,chat_id,author,title,category,link,is_review FROM books WHERE author<>'' ORDER BY author").all();
     const aliases = await loadAuthorAliasData(env);
     const counts = new Map();
     for (const row of rows.results || []) {
       if (isReviewRecord(row)) continue;
       const identity = authorIdentity(row.author, aliases);
-      const item = counts.get(identity.key) || { author: identity.display, count: 0 };
+      const item = counts.get(identity.key) || { author: identity.display, count: 0, bookId: row.id, bookAuthor: row.author };
       item.count += 1;
       counts.set(identity.key, item);
     }
@@ -4445,6 +4766,17 @@ async function catalogPage(env, chatId, kind, page, cleanup = {}, editMessageId 
     visible.forEach((row) => {
       if (row.id) buttons.push([{ text: `${saveToggleLabel(shelf.savedIds.has(Number(row.id)))} — ${String(row.title || "").slice(0, 40)}`, callback_data: `shelf:toggle:${row.id}:c${safePage}` }]);
     });
+  }
+  if (shelf && kind === "authors") {
+    shelf.followButtons = new Map();
+    for (const [index, row] of visible.entries()) {
+      const button = await authorFollowButton(env, userId,
+        { id: row.bookId, author: row.bookAuthor || row.author }, `a${safePage}`);
+      if (button) {
+        shelf.followButtons.set(index, button);
+        buttons.push([button]);
+      }
+    }
   }
   if (shelf) buttons.push([{ text: "🏠 Menu", callback_data: "menu:home" }]);
   const payload = { ...cleanup, ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}) };
@@ -5249,8 +5581,9 @@ async function sendUserHelp(env, message, cleanup = {}) {
   const chatType = searchChatType(message);
   const paragraphs = [
     "စာအုပ်နာမည် ဒါမှမဟုတ် စာရေးသူနာမည်ကို ဒီအတိုင်း ရေးပို့လိုက်ရုံနဲ့ ရှာပေးပါတယ်ရှင်။ စာလုံးပေါင်း နည်းနည်းမှားရင်လည်း အနီးစပ်ဆုံး ပြပေးပါမယ်။",
-    "Channel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ပေါ်လာပြီး 🎲 စာအုပ်အမှတ်မထင်၊ ❤️ ကိုယ့်စာအုပ်စင်၊ 🔥 လူကြိုက်များစာအုပ်များ၊ 🔔 တောင်းထားတဲ့စာအုပ်များ၊ 📱 App အသုံးပြုနည်း တို့ကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။",
+    "Channel Direct Message မှာ “မင်္ဂလာပါ” လို့ ပို့ရင် Menu ပေါ်လာပြီး 🎲 စာအုပ်အမှတ်မထင်၊ ❤️ ကိုယ့်စာအုပ်စင်၊ 🔥 လူကြိုက်များစာအုပ်များ၊ 🔔 တောင်းထားတဲ့စာအုပ်များ၊ 👤 စောင့်ကြည့်ထားတဲ့ စာရေးဆရာများ၊ 📱 App အသုံးပြုနည်း တို့ကို ခလုတ်နှိပ်ရုံနဲ့ ကြည့်နိုင်ပါတယ်။",
     "စာအုပ်တွေ့ရင် “❤️ သိမ်းထားမယ်” ခလုတ်နဲ့ စင်ထဲ သိမ်းထားနိုင်ပြီး နောက်နေ့ ထပ်မရှာဘဲ စင်က ပြန်ဖွင့်နိုင်ပါတယ်။ မတွေ့တဲ့စာအုပ်ကို “🔔 ရလာရင် အကြောင်းကြားပါ” နဲ့ တောင်းထားနိုင်ပါတယ်။",
+    "စာရေးဆရာနာမည် ရှာတွေ့ရင် “🔔 စာအုပ်အသစ် ရရင် အကြောင်းကြားပါ” ခလုတ်နဲ့ စာရေးဆရာကို စောင့်ကြည့်ထားနိုင်ပြီး စာအုပ်အသစ် တင်လိုက်တဲ့အခါ Channel Direct Message မှာ အသိပေးပါမယ်။",
     "EPUB ဖတ်ဖို့ “app ဘယ်လိုသုံးရမလဲ” လို့ မေးလိုက်ရင် အဆင့်ဆင့် ပြပေးပါမယ်။",
   ];
   const buttonRows = [];
@@ -5908,6 +6241,8 @@ async function handleCallback(env, query) {
   if (appHelpParsed && query.message) return handleAppHelpCallback(env, query, appHelpParsed);
   const shelfMenuParsed = parseShelfMenuCallback(query.data);
   if (shelfMenuParsed && query.message) return handleShelfMenuCallback(env, query, shelfMenuParsed);
+  const authorFollowParsed = parseAuthorFollowCallback(query.data);
+  if (authorFollowParsed && query.message) return handleAuthorFollowCallback(env, query, authorFollowParsed);
   if (!/^(miss:|fuzzy:)/.test(String(query.data || ""))) {
     telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
   }

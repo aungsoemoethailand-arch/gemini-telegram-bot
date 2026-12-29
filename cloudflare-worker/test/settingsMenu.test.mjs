@@ -8,13 +8,13 @@ import {
   settingsCategory,
 } from "../src/settingsMenu.js";
 
-// The 16 toggle keys in BOT_SETTING_DEFS (index.js), audited against source
+// The 17 toggle keys in BOT_SETTING_DEFS (index.js), audited against source
 // below so a new toggle cannot silently miss a category.
 const EXPECTED_KEYS = [
   "dm_search", "search_quota", "morning", "group_ai", "dm_ai", "channel_ai",
   "rich", "secretary", "autodelete", "member_search_unlimited", "spam_filter",
   "foreign_script_filter", "member_tags", "channel_menu", "missing_notify",
-  "group_search",
+  "group_search", "author_follow",
 ];
 
 test("every setting key is in exactly one category", () => {
