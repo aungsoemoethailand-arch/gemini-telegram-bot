@@ -40,8 +40,9 @@ AUTO_DELETE_MINUTES = "3"
 # Add it with: npx wrangler secret put GITHUB_SYNC_TOKEN
 
 [triggers]
-# Group greetings at 07:00 Myanmar time (00:30 UTC); worker usage check at 12:00 Myanmar time (05:30 UTC).
-crons = ["30 0 * * *", "30 5 * * *"]
+# Group greetings at 07:00 Myanmar time (00:30 UTC); worker usage check at 12:00 Myanmar time (05:30 UTC);
+# weekly popular-books group announcement Monday 17:00 Myanmar time (10:30 UTC).
+crons = ["30 0 * * *", "30 5 * * *", "30 10 * * *"]
 
 [[d1_databases]]
 binding = "DB"

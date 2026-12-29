@@ -1,8 +1,9 @@
 // Pure helpers for the weekly popular-books group announcement
-// (owner choice 2026-12-30: Group မှာ တနင်္လာမနက် တင်မယ်, mockup
-// widget-4349cefe0a43).
+// (owner choice 2026-12-30: Group မှာ တနင်္လာနေ့ တင်မယ်, mockup
+// widget-4349cefe0a43; time moved to Monday 17:00 Myanmar the same
+// day: "ညနေ 5 နာရီမှ").
 //
-// Every Monday morning (Myanmar time) each connected group gets the
+// Every Monday at 17:00 Myanmar time each connected group gets the
 // previous week's top 5 popular books. Data is the existing weekly
 // popular-search period (popular_search_periods, period_key = that
 // week's Monday), merged by resolved book via popularDedupe.js, so the
@@ -30,12 +31,14 @@ export function isMondayDate(dateText) {
   return !Number.isNaN(date.getTime()) && date.getUTCDay() === 1;
 }
 
-// Announcement window: Monday from 07:00 Myanmar onwards. The 07:00
-// cron is the normal run; if it is late or missed, the 12:00 cron the
-// same Monday still sends. Other days never send. The per-group
-// reservation row guarantees exactly once per week.
+// Announcement window: Monday from 17:00 Myanmar onwards. The 17:00
+// Myanmar cron (10:30 UTC) is the normal run; a late run the same
+// Monday evening still sends. There is no later cron that day, so if
+// the Monday evening run is missed entirely that week is skipped
+// rather than posting on the wrong day. Other days never send. The
+// per-group reservation row guarantees exactly once per week.
 export function weeklyPopularWindowOpen(clock) {
-  return isMondayDate(clock?.date) && Number(clock?.hour) >= 7;
+  return isMondayDate(clock?.date) && Number(clock?.hour) >= 17;
 }
 
 // period_key of the week being announced: the Monday before this

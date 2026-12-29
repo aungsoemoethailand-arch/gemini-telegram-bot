@@ -1114,10 +1114,11 @@ async function sendMorningGreetings(env) {
 }
 
 // Weekly popular-books announcement (owner choice 2026-12-30): every
-// Monday morning each connected group gets last week's top 5 books.
-// Runs on both crons; weeklyPopularWindowOpen gates to Monday 07:00+
-// Myanmar so a late/missed 07:00 run still sends at 12:00 the same
-// Monday, and the weekly_popular_announcements reservation guarantees
+// Monday at 17:00 Myanmar each connected group gets last week's top 5
+// books. Runs on every cron; weeklyPopularWindowOpen gates to Monday
+// 17:00+ Myanmar (the 10:30 UTC cron), a late Monday-evening run still
+// sends, other days never do, and the weekly_popular_announcements
+// reservation guarantees
 // exactly once per group per week. This is a group post, not a command
 // result: it is never queued for auto-delete (queueDelete is only
 // called explicitly for command/result messages).
@@ -1170,8 +1171,8 @@ async function sendWeeklyPopularAnnouncements(env) {
         "UPDATE weekly_popular_announcements SET message_id=? WHERE chat_id=? AND week_key=?"
       ).bind(sent.result?.message_id || null, group.chatId, weekKey).run();
     } catch (error) {
-      // Release the reservation so the next cron this Monday retries;
-      // other groups still get their announcement.
+      // Release the reservation so a later cron this Monday evening
+      // retries; other groups still get their announcement.
       await env.DB.prepare(
         "DELETE FROM weekly_popular_announcements WHERE chat_id=? AND week_key=?"
       ).bind(group.chatId, weekKey).run();

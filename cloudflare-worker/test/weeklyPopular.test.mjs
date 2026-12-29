@@ -20,15 +20,19 @@ const book = (id, title = `စာအုပ်${id}`, author = `ဆရာ${id}`) 
 const row = (id, users, searches = users) =>
   ({ query_text: `q${id}`, total_searches: searches, unique_users: users, book: book(id) });
 
-test("Monday only, from 07:00 Myanmar, late Monday still sends", () => {
+test("Monday only, from 17:00 Myanmar, late Monday evening still sends", () => {
   // 2027-01-04 is a Monday; 2026-12-30 is a Wednesday.
   assert.equal(isMondayDate("2027-01-04"), true);
   assert.equal(isMondayDate("2026-12-30"), false);
-  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 7, minute: 0 }), true);
-  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 12, minute: 0 }), true);
-  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 6, minute: 59 }), false);
-  assert.equal(weeklyPopularWindowOpen({ date: "2026-12-30", hour: 7, minute: 0 }), false);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 17, minute: 0 }), true);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 16, minute: 59 }), false);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 7, minute: 0 }), false);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 12, minute: 0 }), false);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-04", hour: 20, minute: 30 }), true);
+  assert.equal(weeklyPopularWindowOpen({ date: "2026-12-30", hour: 17, minute: 0 }), false);
+  // Missed Monday evening: Tuesday never sends (that week is skipped).
   assert.equal(weeklyPopularWindowOpen({ date: "2027-01-05", hour: 7, minute: 0 }), false);
+  assert.equal(weeklyPopularWindowOpen({ date: "2027-01-05", hour: 17, minute: 0 }), false);
 });
 
 test("announced week is the previous Mon-Sun week", () => {
@@ -100,6 +104,13 @@ test("wiring: cron job, reservation dedupe, never auto-deleted", () => {
   assert.doesNotMatch(body, /queueDelete|cleanup_tasks/);
   assert.match(body, /connectedGroups\(env\)/);
   assert.match(body, /richSearchEnabled\(env, "group"\)/);
+  // Third cron: 10:30 UTC = 17:00 Myanmar, alongside 07:00 and 12:00.
+  const wrangler = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  assert.match(wrangler, /crons = \["30 0 \* \* \*", "30 5 \* \* \*", "30 10 \* \* \*"\]/);
+  // Morning greeting and usage check stay pinned to their own crons,
+  // so the 17:00 run cannot re-send either.
+  assert.match(source, /const morningRun = controller\.cron === "30 0 \* \* \*";/);
+  assert.match(source, /const usageRun = controller\.cron === "30 5 \* \* \*";/);
 });
 
 test("migration creates the reservation table and is idempotent-shaped", () => {
