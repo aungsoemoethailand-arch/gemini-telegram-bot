@@ -6475,7 +6475,11 @@ async function handleCallback(env, query) {
     const session = cachedQuery ? { query: cachedQuery } : await env.DB.prepare("SELECT query FROM search_sessions WHERE token=? AND created_at>? ").bind(searchMatch[1], Math.floor(Date.now() / 1000) - 86400).first();
     if (!session) return editMessage(env, message.chat.id, message.message_id, "ဒီရှာဖွေမှု button သက်တမ်းကုန်သွားပါပြီရှင်။ စာအုပ်နာမည် ပြန်ရေးရှာပေးပါနော်။").catch(() => null);
     const stored = String(session.query || "");
-    let query;
+    // Named searchQuery, never `query`: a local `query` here shadows the
+    // callback_query parameter, so query.from?.id below read the search
+    // string instead of the tapping user and page 2+ lost its
+    // ❤️/🔔/🏠 Menu buttons (owner live test 2026-12-29).
+    let searchQuery;
     let exact;
     let mention = "";
     let introIndex = 0;
@@ -6484,7 +6488,7 @@ async function handleCallback(env, query) {
     let storedChatType = "";
     try {
       const parsed = JSON.parse(stored);
-      query = String(parsed.query || "");
+      searchQuery = String(parsed.query || "");
       exact = Boolean(parsed.exact);
       mention = String(parsed.mention || "");
       introIndex = Number(parsed.introIndex) || 0;
@@ -6493,9 +6497,9 @@ async function handleCallback(env, query) {
       storedChatType = parsed.chatType || "";
     } catch {
       exact = stored.startsWith("__exact__");
-      query = stored.replace(/^__(?:exact|fuzzy)__/, "");
+      searchQuery = stored.replace(/^__(?:exact|fuzzy)__/, "");
     }
-    return sendSearchPage(env, message.chat.id, query, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, resolveListChatType(storedChatType, searchChatType(message)), query.from?.id || null);
+    return sendSearchPage(env, message.chat.id, searchQuery, Number(searchMatch[2]), directMessageExtra(message), exact, searchMatch[1], message.message_id, mention, introIndex, cachedRows, formatRequest, resolveListChatType(storedChatType, searchChatType(message)), query.from?.id || null);
   }
   const catalogMatch = String(action || "").match(/^catalog:(authors|books):(\d+)(:d)?$/);
   if (catalogMatch) return catalogPage(env, message.chat.id, catalogMatch[1], Number(catalogMatch[2]), {}, message.message_id, resolveListChatType(catalogMatch[3] ? "channel_dm" : "", searchChatType(message)), query.from?.id || null);

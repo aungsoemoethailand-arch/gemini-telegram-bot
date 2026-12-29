@@ -105,5 +105,10 @@ export function pushRichRow(blocks, buttons) {
 export function resolveListChatType(storedChatType, detectedChatType) {
   const stored = String(storedChatType || "");
   if (["channel_dm", "private", "group", "supergroup"].includes(stored)) return stored;
+  // Legacy buttons/sessions stored no chat type. A pagination callback
+  // whose chat type is "channel" can only be Channel DM (search lists
+  // never render in a channel post), so treat it as channel_dm instead
+  // of dropping the ❤️/🔔/🏠 Menu buttons.
+  if (detectedChatType === "channel") return "channel_dm";
   return detectedChatType || "private";
 }
