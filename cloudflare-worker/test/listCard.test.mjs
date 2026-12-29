@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  actionButtonsRow,
+  LIST_DIVIDER,
+  actionButton,
   bookListLabel,
+  htmlItemLines,
+  itemButtonsRow,
   navButtonsRow,
   numberedListText,
+  pushRichItem,
   pushRichRow,
-  readButtonsRow,
+  readButton,
   richButtonRow,
-  shelfButtonsRow,
+  richItemBlocks,
+  shelfButton,
 } from "../src/listCard.js";
 
 test("numbered list text keeps global numbering on page 2", () => {
-  assert.equal(
-    numberedListText(["က", "ခ", "ဂ"], 6),
-    "6. က\n7. ခ\n8. ဂ",
-  );
+  assert.equal(numberedListText(["က", "ခ", "ဂ"], 6), "6. က\n7. ခ\n8. ဂ");
   assert.equal(numberedListText(["a"]), "1. a");
   assert.equal(numberedListText([]), "");
 });
@@ -27,36 +29,59 @@ test("author search labels carry no author repeat and no category", () => {
   assert.equal(bookListLabel({ title: "x" }), "x");
 });
 
-test("read row is one row of 📖 n buttons, skipping missing links", () => {
-  const row = readButtonsRow([
-    { number: 6, url: "https://t.me/a" },
-    { number: 7, url: "" },
-    { number: 8, url: "https://t.me/b" },
+test("per-book row is [📖 ဖတ်ရန်][❤️ သိမ်းမယ်], saved shows 💔 ဖယ်မယ်", () => {
+  assert.deepEqual(
+    itemButtonsRow([readButton("https://t.me/a"), shelfButton(false, "shelf:toggle:11:qabc.0")]),
+    [
+      { text: "📖 ဖတ်ရန်", url: "https://t.me/a" },
+      { text: "❤️ သိမ်းမယ်", callback_data: "shelf:toggle:11:qabc.0" },
+    ],
+  );
+  assert.equal(shelfButton(true, "shelf:toggle:11:qabc.0").text, "💔 ဖယ်မယ်");
+  // Group/Bot DM: read button only, missing link drops out.
+  assert.deepEqual(itemButtonsRow([readButton("https://t.me/a"), null]), [
+    { text: "📖 ဖတ်ရန်", url: "https://t.me/a" },
   ]);
-  assert.deepEqual(row, [
-    { text: "📖 6", url: "https://t.me/a" },
-    { text: "📖 8", url: "https://t.me/b" },
-  ]);
+  assert.equal(readButton(""), null);
+  assert.equal(shelfButton(false, ""), null);
 });
 
-test("shelf row shows ❤️ n and 💔 n for saved books", () => {
-  const row = shelfButtonsRow([
-    { number: 1, saved: false, callback_data: "shelf:toggle:11:qabc.0" },
-    { number: 2, saved: true, callback_data: "shelf:toggle:12:qabc.0" },
-  ]);
-  assert.deepEqual(row.map((b) => b.text), ["❤️ 1", "💔 2"]);
-  assert.equal(row[1].callback_data, "shelf:toggle:12:qabc.0");
+test("action buttons carry full Style A labels", () => {
+  assert.deepEqual(actionButton("❌ ပယ်ဖျက်မယ်", "miss:cancel:9:list0"),
+    { text: "❌ ပယ်ဖျက်မယ်", callback_data: "miss:cancel:9:list0" });
+  assert.equal(actionButton("🗑️ ဖြုတ်မယ်", "author:remove:4:1").text, "🗑️ ဖြုတ်မယ်");
+  assert.equal(actionButton("🗑️ ပယ်မယ်", "miss:dismiss:t").text, "🗑️ ပယ်မယ်");
+  assert.equal(actionButton("🔔 စောင့်ကြည့်မယ်", "author:toggle:1:a0").text, "🔔 စောင့်ကြည့်မယ်");
+  assert.equal(actionButton("🔕 ဖြုတ်မယ်", "author:toggle:1:a0").text, "🔕 ဖြုတ်မယ်");
+  assert.equal(actionButton("🗑️ ဖယ်မယ်", ""), null);
 });
 
-test("action rows number cancel/remove buttons", () => {
-  assert.deepEqual(
-    actionButtonsRow("❌", [{ number: 3, callback_data: "miss:cancel:9:list0" }]),
-    [{ text: "❌ 3", callback_data: "miss:cancel:9:list0" }],
-  );
-  assert.deepEqual(
-    actionButtonsRow("🗑️", [{ number: 10, callback_data: "author:remove:4:1" }]).map((b) => b.text),
-    ["🗑️ 10"],
-  );
+test("rich item is divider + numbered label + sub, then its button row", () => {
+  const blocks = richItemBlocks({
+    number: 6,
+    label: "ငှက်ကလေး",
+    sub: "❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်",
+    buttons: [readButton("https://t.me/a"), shelfButton(true, "shelf:toggle:9:h1")],
+  });
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].type, "paragraph");
+  assert.equal(blocks[0].text, `${LIST_DIVIDER}\n6. ငှက်ကလေး\n❤️ လူ ၄ ယောက် သိမ်းထားပါတယ်`);
+  assert.equal(blocks[1].type, "buttons");
+  assert.deepEqual(blocks[1].buttons.map((b) => b.text), ["📖 ဖတ်ရန်", "💔 ဖယ်မယ်"]);
+  // No buttons: text block only, page-2 numbering preserved.
+  const textOnly = richItemBlocks({ number: 10, label: "x" });
+  assert.equal(textOnly.length, 1);
+  assert.ok(textOnly[0].text.endsWith("10. x"));
+  const all = [];
+  pushRichItem(all, { number: 1, label: "a", buttons: [readButton("https://t.me/a")] });
+  pushRichItem(all, { number: 2, label: "b", buttons: [] });
+  assert.equal(all.length, 3);
+});
+
+test("html item lines mirror divider + bold label + sub", () => {
+  assert.deepEqual(htmlItemLines({ number: 7, label: "ငှက်ကလေး", sub: "စာအုပ် ၃ အုပ်" }),
+    [LIST_DIVIDER, "<b>7. ငှက်ကလေး</b>", "စာအုပ် ၃ အုပ်"]);
+  assert.deepEqual(htmlItemLines({ number: 1, label: "a" }), [LIST_DIVIDER, "<b>1. a</b>"]);
 });
 
 test("bottom nav row matches mockup labels and omits missing routes", () => {
@@ -64,28 +89,18 @@ test("bottom nav row matches mockup labels and omits missing routes", () => {
     navButtonsRow({ prevCallback: "search:t:0", nextCallback: "search:t:2", homeCallback: "menu:home" }).map((b) => b.text),
     ["⬅️ အရင်", "နောက် ➡️", "🏠 Menu"],
   );
-  // Group surface: no Menu button.
-  assert.deepEqual(
-    navButtonsRow({ nextCallback: "search:t:1" }).map((b) => b.text),
-    ["နောက် ➡️"],
-  );
+  assert.deepEqual(navButtonsRow({ nextCallback: "search:t:1" }).map((b) => b.text), ["နောက် ➡️"]);
   assert.deepEqual(navButtonsRow({}), []);
 });
 
 test("rich row block holds the whole row in one buttons block", () => {
-  const buttons = readButtonsRow([
-    { number: 1, url: "https://t.me/a" },
-    { number: 2, url: "https://t.me/b" },
-    { number: 3, url: "https://t.me/c" },
-    { number: 4, url: "https://t.me/d" },
-    { number: 5, url: "https://t.me/e" },
-  ]);
-  const block = richButtonRow(buttons);
+  const row = itemButtonsRow([readButton("https://t.me/a"), shelfButton(false, "shelf:toggle:1")]);
+  const block = richButtonRow(row);
   assert.equal(block.type, "buttons");
-  assert.equal(block.buttons.length, 5);
+  assert.equal(block.buttons.length, 2);
   assert.equal(richButtonRow([]), null);
   const blocks = [];
   pushRichRow(blocks, []);
-  pushRichRow(blocks, buttons);
+  pushRichRow(blocks, row);
   assert.equal(blocks.length, 1);
 });
