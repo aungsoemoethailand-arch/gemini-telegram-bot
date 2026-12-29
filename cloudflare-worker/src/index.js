@@ -5,7 +5,7 @@ import { WEBHOOK_SECRET_HEADER, webhookSetupDecision, webhookUpdateAllowed } fro
 import { decideForeignScriptAction, foreignScriptMatch } from "./foreignScript.js";
 import { directMessagesTopicId, isChannelDirectMessage, isChannelMenuGreeting, parseShelfMenuCallback, rankHeartBooks, saveToggleLabel, shelfPage } from "./shelfMenu.js";
 import { appHelpContent, isAppHelpIntent, parseAppHelpCallback } from "./appHelp.js";
-import { decideTelegramRetry } from "./telegramRetry.js";
+import { classifyBenignTelegramError, decideTelegramRetry, isBenignTelegramErrorMessage } from "./telegramRetry.js";
 import { chunkHelpText, isAllowedChannelPost, isMeaningfulQuery, parseAdminHelpCallback, removeCommandRoute, reportThrottleDecision, settingEnvDefault } from "./redFixes.js";
 import { PRUNE_BATCH_LIMIT, PRUNE_TABLES, errorAlertSignature, helpKindForCommand, sanitizeErrorMessage, pruneCutoffSeconds, secretaryHourlyLimit, shouldSendErrorAlert } from "./opsBundle.js";
 import { SETTINGS_CATEGORIES, parseSettingsCallback, settingsCategory } from "./settingsMenu.js";
@@ -1262,6 +1262,20 @@ async function telegram(env, method, body) {
       clearTimeout(timeout);
     }
     if (response.ok && payload.ok !== false) return payload;
+    // Benign 400s (no-op edit on re-tap, stale/deleted message, expired
+    // callback query) are success, not errors: return ok-shaped, log
+    // only, never throw into the owner-alert path, never send a
+    // duplicate replacement. See classifyBenignTelegramError.
+    const benign = classifyBenignTelegramError({
+      method,
+      status: response.status,
+      errorCode: payload.error_code,
+      description: payload.description,
+    });
+    if (benign) {
+      console.log("Telegram benign", method, benign);
+      return { ok: true, result: true, benign };
+    }
     const decision = decideTelegramRetry({
       method,
       attempt,
@@ -2215,6 +2229,12 @@ async function checkWorkerUsageAlert(env) {
 // 10/day) so isolate restarts cannot spam. Never throws and never alerts
 // about its own failure. Message carries no secrets or user text.
 async function alertOwnerError(env, source, error) {
+  // Benign Telegram 400s (message is not modified etc.) never alert,
+  // even if a caller bypassed the telegram() helper's own handling.
+  if (isBenignTelegramErrorMessage(error)) {
+    console.log("Owner alert skipped (benign)", source, error?.message || "unknown error");
+    return;
+  }
   try {
     const ownerId = adminId(env);
     if (!ownerId) return;

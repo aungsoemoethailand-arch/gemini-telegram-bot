@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   TELEGRAM_MAX_ATTEMPTS,
   TELEGRAM_MAX_TOTAL_WAIT_MS,
+  classifyBenignTelegramError,
   decideTelegramRetry,
+  isBenignTelegramErrorMessage,
   isIdempotentTelegramMethod,
 } from "../src/telegramRetry.js";
 
@@ -89,4 +91,45 @@ test("idempotent allowlist", () => {
   assert.equal(isIdempotentTelegramMethod("sendMessage"), false);
   assert.equal(isIdempotentTelegramMethod(""), false);
   assert.equal(isIdempotentTelegramMethod(undefined), false);
+});
+
+test("benign: re-tap no-op edit (message is not modified) is success class", () => {
+  const description = "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message";
+  for (const method of ["editMessageText", "editMessageReplyMarkup", "editMessageCaption", "editMessageMedia"]) {
+    assert.equal(
+      classifyBenignTelegramError({ method, status: 400, errorCode: 400, description }),
+      "message_not_modified",
+      method,
+    );
+  }
+});
+
+test("benign: stale edit targets and already-deleted messages", () => {
+  assert.equal(classifyBenignTelegramError({ method: "editMessageText", status: 400, description: "Bad Request: message to edit not found" }), "message_to_edit_not_found");
+  assert.equal(classifyBenignTelegramError({ method: "editMessageText", status: 400, description: "Bad Request: message can't be edited" }), "message_cannot_be_edited");
+  assert.equal(classifyBenignTelegramError({ method: "deleteMessage", status: 400, description: "Bad Request: message to delete not found" }), "message_to_delete_not_found");
+});
+
+test("benign: expired callback query answer", () => {
+  assert.equal(
+    classifyBenignTelegramError({ method: "answerCallbackQuery", status: 400, description: "Bad Request: query is too old and response timeout expired or query ID is invalid" }),
+    "callback_query_expired",
+  );
+});
+
+test("not benign: other 400s and wrong method/status still error", () => {
+  // Real request bugs must keep alerting.
+  assert.equal(classifyBenignTelegramError({ method: "editMessageText", status: 400, description: "Bad Request: can't parse entities" }), null);
+  assert.equal(classifyBenignTelegramError({ method: "sendMessage", status: 400, description: "Bad Request: message is not modified" }), null);
+  assert.equal(classifyBenignTelegramError({ method: "editMessageText", status: 403, description: "Forbidden: message is not modified" }), null);
+  assert.equal(classifyBenignTelegramError({ method: "editMessageText", status: 400, description: "" }), null);
+  assert.equal(classifyBenignTelegramError({}), null);
+});
+
+test("benign error-message guard for the owner-alert path", () => {
+  assert.equal(isBenignTelegramErrorMessage(new Error("Telegram editMessageText HTTP 400: Bad Request: message is not modified: specified new message content")), true);
+  assert.equal(isBenignTelegramErrorMessage(new Error("Telegram answerCallbackQuery HTTP 400: Bad Request: query is too old and response timeout expired or query ID is invalid")), true);
+  assert.equal(isBenignTelegramErrorMessage(new Error("Telegram sendMessage HTTP 400: Bad Request: chat not found")), false);
+  assert.equal(isBenignTelegramErrorMessage(new Error("Telegram editMessageText HTTP 500: Internal Server Error")), false);
+  assert.equal(isBenignTelegramErrorMessage(null), false);
 });
