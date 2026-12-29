@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/missingRequests.test.mjs test/memberTags.test.mjs test/webhookSecret.test.mjs test/foreignScript.test.mjs test/shelfMenu.test.mjs test/appHelp.test.mjs test/telegramRetry.test.mjs test/opsBundle.test.mjs test/redFixes.test.mjs test/settingsMenu.test.mjs test/yellowFixes.test.mjs test/englishQuery.test.mjs test/authorFollow.test.mjs test/listCard.test.mjs test/paginationHeart.test.mjs test/popularDedupe.test.mjs test/missingThreshold.test.mjs test/searchResults.test.mjs"
+    "test": "node --test test/missingRequests.test.mjs test/memberTags.test.mjs test/webhookSecret.test.mjs test/foreignScript.test.mjs test/shelfMenu.test.mjs test/appHelp.test.mjs test/telegramRetry.test.mjs test/opsBundle.test.mjs test/redFixes.test.mjs test/settingsMenu.test.mjs test/yellowFixes.test.mjs test/englishQuery.test.mjs test/authorFollow.test.mjs test/listCard.test.mjs test/paginationHeart.test.mjs test/popularDedupe.test.mjs test/missingThreshold.test.mjs test/searchResults.test.mjs test/weeklyPopular.test.mjs"
   },
   "keywords": [],
   "author": "",

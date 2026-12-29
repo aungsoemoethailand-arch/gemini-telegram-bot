@@ -16,7 +16,7 @@ export const SETTINGS_CATEGORIES = [
   {
     id: "group",
     title: "👥 Group စီမံမှု",
-    keys: ["spam_filter", "foreign_script_filter", "member_tags", "autodelete"],
+    keys: ["spam_filter", "foreign_script_filter", "member_tags", "autodelete", "weekly_popular"],
   },
   {
     id: "channel",

@@ -14,6 +14,7 @@ import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery
 import { bookListLabel, htmlItemRows, htmlItemSubLines, navButtonsRow, numberedListText, pushRichItems, pushRichRow, resolveListChatType, shelfItemAction } from "./listCard.js";
 import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, authorFollowCapDecision, isAuthorFollowMatch, parseAuthorFollowCallback, planAuthorNotifications } from "./authorFollow.js";
 import { mergePopularRows } from "./popularDedupe.js";
+import { previousWeekKey, selectWeeklyPopularBooks, weeklyPopularBlocks, weeklyPopularHtml, weeklyPopularWindowOpen } from "./weeklyPopular.js";
 import { rehydrateSessionRows, searchTotalText, sessionRowRefs, sessionRowsNeedRehydrate } from "./searchResults.js";
 
 // No result cap: search filters the cached catalog in memory, so all
@@ -537,6 +538,10 @@ function morningGreetingEnabled(env) {
   return runtimeSetting(env, "morning", settingDefault(env, "ENABLE_MORNING_GREETING"));
 }
 
+function weeklyPopularEnabled(env) {
+  return runtimeSetting(env, "weekly_popular", settingDefault(env, "WEEKLY_POPULAR_ENABLED"));
+}
+
 function memberGreetingEnabled(env) {
   return env.ENABLE_MEMBER_GREETING !== "false" && env.ENABLE_MEMBER_GREETING !== "0";
 }
@@ -572,6 +577,7 @@ const BOT_SETTING_DEFS = [
   ["missing_threshold_alert", "🔔 တောင်းဆိုမှု သတိပေးချက် (လူ ၅ ယောက်)", "MISSING_THRESHOLD_ALERT_ENABLED"],
   ["group_search", "👥 Group ထဲ စာအုပ်ရှာခွင့်", "GROUP_SEARCH_ENABLED"],
   ["author_follow", "👤 စာရေးဆရာ စောင့်ကြည့်စနစ်", "AUTHOR_FOLLOW_ENABLED"],
+  ["weekly_popular", "🔥 အပတ်စဉ် လူကြိုက်အများဆုံး ကြေညာချက်", "WEEKLY_POPULAR_ENABLED"],
 ];
 
 async function refreshRuntimeSettings(env, force = false) {
@@ -1103,6 +1109,75 @@ async function sendMorningGreetings(env) {
     }
     // Small spacing so a many-group greeting burst does not trip Telegram
     // rate limits in the first place; 429 retry is the safety net.
+    await sleep(100);
+  }
+}
+
+// Weekly popular-books announcement (owner choice 2026-12-30): every
+// Monday morning each connected group gets last week's top 5 books.
+// Runs on both crons; weeklyPopularWindowOpen gates to Monday 07:00+
+// Myanmar so a late/missed 07:00 run still sends at 12:00 the same
+// Monday, and the weekly_popular_announcements reservation guarantees
+// exactly once per group per week. This is a group post, not a command
+// result: it is never queued for auto-delete (queueDelete is only
+// called explicitly for command/result messages).
+async function sendWeeklyPopularAnnouncements(env) {
+  if (!weeklyPopularEnabled(env)) return;
+  const clock = myanmarClock();
+  if (!weeklyPopularWindowOpen(clock)) return;
+  const weekKey = previousWeekKey(clock.date);
+  const rows = await env.DB.prepare(
+    `SELECT p.search_key,p.query_text,p.total_searches,p.last_searched_at,
+            COUNT(DISTINCT u.user_id) AS unique_users,GROUP_CONCAT(u.user_id) AS user_ids
+     FROM popular_search_periods p
+     LEFT JOIN popular_search_period_users u
+       ON u.scope=p.scope AND u.period_type=p.period_type
+      AND u.period_key=p.period_key AND u.search_key=p.search_key
+     WHERE p.scope='channel_dm' AND p.period_type='week' AND p.period_key=?
+     GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches,p.last_searched_at
+     ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 50`
+  ).bind(weekKey).all();
+  const candidates = [];
+  for (const row of rows.results || []) {
+    const found = await searchBooks(env, row.query_text);
+    candidates.push({ ...row, book: found.find((book) => book.title && book.link) || null });
+  }
+  const books = selectWeeklyPopularBooks(mergePopularRows(candidates, normalize, 10));
+  if (!books.length) {
+    console.log("Weekly popular announcement skipped: fewer than 3 qualifying books", weekKey);
+    return;
+  }
+  const groups = await connectedGroups(env);
+  for (const group of groups) {
+    const reservation = await env.DB.prepare(
+      "INSERT OR IGNORE INTO weekly_popular_announcements(chat_id,week_key,sent_at) VALUES(?,?,?)"
+    ).bind(group.chatId, weekKey, Math.floor(Date.now() / 1000)).run();
+    if (reservation.meta?.changes !== 1) continue;
+    try {
+      let sent = null;
+      if (richSearchEnabled(env, "group")) {
+        try {
+          sent = await sendRichMessage(env, group.chatId,
+            { blocks: weeklyPopularBlocks(books), is_rtl: false }, {});
+        } catch (error) {
+          console.log("Rich weekly popular failed; using HTML fallback", group.chatId, error?.message || "unknown error");
+        }
+      }
+      if (!sent) {
+        sent = await sendMessage(env, group.chatId, weeklyPopularHtml(books, escapeHtml));
+      }
+      await env.DB.prepare(
+        "UPDATE weekly_popular_announcements SET message_id=? WHERE chat_id=? AND week_key=?"
+      ).bind(sent.result?.message_id || null, group.chatId, weekKey).run();
+    } catch (error) {
+      // Release the reservation so the next cron this Monday retries;
+      // other groups still get their announcement.
+      await env.DB.prepare(
+        "DELETE FROM weekly_popular_announcements WHERE chat_id=? AND week_key=?"
+      ).bind(group.chatId, weekKey).run();
+      console.log("Weekly popular announcement failed", group.chatId, error?.message || "unknown error");
+      await alertOwnerError(env, "cron:weeklyPopular", error);
+    }
     await sleep(100);
   }
 }
@@ -6686,6 +6761,7 @@ export default {
         job("ensureWebhook", ensureWebhook(env)),
         job("cleanupDue", cleanupDue(env)),
         job("morningGreeting", morningRun ? sendMorningGreetings(env) : null),
+        job("weeklyPopular", sendWeeklyPopularAnnouncements(env)),
         job("pruneWebhookUpdates", pruneWebhookUpdates(env)),
         job("pruneOldLogs", pruneOldLogs(env)),
         job("githubSync", syncPendingGitHub(env)),
