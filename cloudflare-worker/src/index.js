@@ -13,6 +13,7 @@ import { MISSING_PROMPT_TTL_SECONDS, SPAM_STRIKE_DECAY_SECONDS, callbackRateDeci
 import { ENGLISH_QUERY_GUIDANCE, isEnglishOnlySearchQuery } from "./englishQuery.js";
 import { bookListLabel, htmlItemRows, htmlItemSubLines, navButtonsRow, numberedListText, pushRichItems, pushRichRow, resolveListChatType, shelfItemAction } from "./listCard.js";
 import { AUTHOR_NOTIFY_TOTAL_CAP, authorBookKey, authorFollowButtonLabel, authorFollowCapDecision, isAuthorFollowMatch, parseAuthorFollowCallback, planAuthorNotifications } from "./authorFollow.js";
+import { mergePopularRows } from "./popularDedupe.js";
 
 const MAX_BOOK_RESULTS = 40;
 const BOOK_RESULTS_PER_PAGE = 5;
@@ -336,19 +337,27 @@ async function popularSearchReport(env, message, requestedPeriod = "all") {
   const period = ["week", "month"].includes(requestedPeriod) ? requestedPeriod : "all";
   let rows;
   let title = "Channel Direct Message — စုစုပေါင်း";
+  // Fetch extra candidates, then merge spelling/query variants that resolve
+  // to the same book (see popularDedupe.js) before taking the top 10.
   if (period === "all") {
     rows = await env.DB.prepare(
-      "SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches HAVING COUNT(DISTINCT u.user_id) >= 5 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10"
+      "SELECT s.search_key,s.query_text,s.total_searches,s.last_searched_at,COUNT(DISTINCT u.user_id) AS unique_users,GROUP_CONCAT(u.user_id) AS user_ids FROM popular_searches s LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key WHERE s.scope=? GROUP BY s.scope,s.search_key,s.query_text,s.total_searches,s.last_searched_at HAVING COUNT(DISTINCT u.user_id) >= 5 ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 50"
     ).bind(scope).all();
   } else {
     const periodKey = popularPeriodKeys()[period];
     title = `Channel Direct Message — ${period === "week" ? `ဒီတစ်ပတ် (${periodKey})` : `ဒီလ (${periodKey})`}`;
     rows = await env.DB.prepare(
-      "SELECT p.query_text,p.total_searches,COUNT(DISTINCT u.user_id) AS unique_users FROM popular_search_periods p LEFT JOIN popular_search_period_users u ON u.scope=p.scope AND u.period_type=p.period_type AND u.period_key=p.period_key AND u.search_key=p.search_key WHERE p.scope=? AND p.period_type=? AND p.period_key=? GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches HAVING COUNT(DISTINCT u.user_id) >= 5 ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 10"
+      "SELECT p.search_key,p.query_text,p.total_searches,p.last_searched_at,COUNT(DISTINCT u.user_id) AS unique_users,GROUP_CONCAT(u.user_id) AS user_ids FROM popular_search_periods p LEFT JOIN popular_search_period_users u ON u.scope=p.scope AND u.period_type=p.period_type AND u.period_key=p.period_key AND u.search_key=p.search_key WHERE p.scope=? AND p.period_type=? AND p.period_key=? GROUP BY p.scope,p.period_type,p.period_key,p.search_key,p.query_text,p.total_searches,p.last_searched_at HAVING COUNT(DISTINCT u.user_id) >= 5 ORDER BY p.total_searches DESC,unique_users DESC,p.last_searched_at DESC LIMIT 50"
     ).bind(scope, period, periodKey).all();
   }
-  if (!(rows.results || []).length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
-  const lines = (rows.results || []).map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b> — 👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
+  const candidates = [];
+  for (const row of rows.results || []) {
+    const found = await searchBooks(env, row.query_text);
+    candidates.push({ ...row, book: found.find((book) => book.title && book.link) || null });
+  }
+  const merged = mergePopularRows(candidates, normalize, 10);
+  if (!merged.length) return `<b>📈 Popular Search — ${title}</b>\n\nအနည်းဆုံး လူ ၅ ယောက်က ရှာထားတဲ့ လူကြိုက်များသော ရှာဖွေမှု မရှိသေးပါ။`;
+  const lines = merged.map((row, index) => `${index + 1}. <b>${escapeHtml(row.query_text)}</b> — 👥 လူ ${Number(row.unique_users || 0).toLocaleString()} ယောက် · 🔎 ${Number(row.total_searches || 0).toLocaleString()} ကြိမ်`);
   return `<b>📈 Popular Search — ${title}</b>\n\nအများဆုံးရှာထားသော စာရေးသူ/စာအုပ်နာမည်များ\n\n${lines.join("\n")}\n\n<i>လူဦးရေ = မတူညီသော user အရေအတွက်၊ ရှာကြိမ် = စုစုပေါင်းရှာဖွေမှု</i>`;
 }
 
@@ -4131,16 +4140,24 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
     ).all();
     allPopular = rankHeartBooks(rows.results || []);
   } else {
+    // Extra candidates, then merge variants resolving to the same book so
+    // one book never appears twice (see popularDedupe.js).
     const rows = await env.DB.prepare(
-      `SELECT s.query_text,s.total_searches,COUNT(DISTINCT u.user_id) AS unique_users
+      `SELECT s.search_key,s.query_text,s.total_searches,s.last_searched_at,
+              COUNT(DISTINCT u.user_id) AS unique_users,GROUP_CONCAT(u.user_id) AS user_ids
        FROM popular_searches s
        LEFT JOIN popular_search_users u ON u.scope=s.scope AND u.search_key=s.search_key
        WHERE s.scope='channel_dm'
-       GROUP BY s.scope,s.search_key,s.query_text,s.total_searches
+       GROUP BY s.scope,s.search_key,s.query_text,s.total_searches,s.last_searched_at
        HAVING COUNT(DISTINCT u.user_id) >= 5
-       ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 10`
+       ORDER BY s.total_searches DESC,unique_users DESC,s.last_searched_at DESC LIMIT 50`
     ).all();
-    allPopular = rows.results || [];
+    const candidates = [];
+    for (const row of rows.results || []) {
+      const found = await searchBooks(env, row.query_text);
+      candidates.push({ ...row, book: found.find((book) => book.title && book.link) || null });
+    }
+    allPopular = mergePopularRows(candidates, normalize, 10);
   }
   // 5 per page (top 10 total = 2 pages) so the card stays short.
   const { page: safePage, pageCount, items: popular } = shelfPage(allPopular, page, 5);
@@ -4167,11 +4184,7 @@ async function sendPopularBooks(env, message, userId, editMessageId = null, page
     if (hearts) {
       books = popular;
     } else {
-      books = [];
-      for (const row of popular) {
-        const found = await searchBooks(env, row.query_text);
-        books.push(found.find((book) => book.title && book.link) || null);
-      }
+      books = popular.map((row) => row.book || null);
     }
     const saved = await savedBookIds(env, userId, books.map((book) => book?.id));
     blocks.push({ type: "paragraph", text: sub });
